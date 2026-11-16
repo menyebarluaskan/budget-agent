@@ -10,6 +10,9 @@ import type {
 	BudgetUpdate,
 	Dashboard,
 	DateRange,
+	Receipt,
+	ReceiptProcessAIResponse,
+	ReceiptUploadResponse,
 	SpendingAnalytics,
 	Tag,
 	TagInput,
@@ -363,4 +366,67 @@ export function renameWorkspace(id: string, name: string, fetcher: Fetcher = fet
 		method: 'PATCH',
 		body: JSON.stringify({ name })
 	});
+}
+
+/** Upload a receipt image. Returns OCR text (Tesseract) and status. */
+export async function uploadReceipt(
+	file: File,
+	fetcher: Fetcher = fetch
+): Promise<ReceiptUploadResponse> {
+	const formData = new FormData();
+	formData.append('file', file);
+
+	const response = await fetcher('/api/v1/receipts', {
+		method: 'POST',
+		headers: {
+			Accept: 'application/json',
+			...(getActiveWorkspaceId() ? { 'X-Workspace-Id': getActiveWorkspaceId()! } : {})
+		},
+		body: formData
+	});
+
+	if (!response.ok) {
+		throw new ApiError(response.status, await errorMessage(response));
+	}
+	return (await response.json()) as ReceiptUploadResponse;
+}
+
+/** Send receipt to AI for structured parsing (explicit user consent). */
+export function processReceiptAI(
+	receiptId: string,
+	fetcher: Fetcher = fetch
+): Promise<ReceiptProcessAIResponse> {
+	return requestJSON<ReceiptProcessAIResponse>(
+		`/api/v1/receipts/${encodeURIComponent(receiptId)}/process-ai`,
+		fetcher,
+		{ method: 'POST' }
+	);
+}
+
+/** Fetch a receipt by ID. */
+export function getReceipt(id: string, fetcher: Fetcher = fetch): Promise<Receipt> {
+	return requestJSON<Receipt>(`/api/v1/receipts/${encodeURIComponent(id)}`, fetcher);
+}
+
+/** Link a receipt to a transaction (or unlink). */
+export function updateReceiptTransaction(
+	receiptId: string,
+	transactionId: string | null,
+	fetcher: Fetcher = fetch
+): Promise<{ receipt_id: string; transaction_id: string | null }> {
+	return requestJSON(`/api/v1/receipts/${encodeURIComponent(receiptId)}`, fetcher, {
+		method: 'PATCH',
+		body: JSON.stringify({ transaction_id: transactionId })
+	});
+}
+
+/** Fetch the receipt linked to a transaction. */
+export function getTransactionReceipt(
+	transactionId: string,
+	fetcher: Fetcher = fetch
+): Promise<Receipt> {
+	return requestJSON<Receipt>(
+		`/api/v1/transactions/${encodeURIComponent(transactionId)}/receipt`,
+		fetcher
+	);
 }

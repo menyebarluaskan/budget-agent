@@ -6,11 +6,14 @@
 		ApiError,
 		deleteTransaction as removeTransaction,
 		getTransaction,
+		getTransactionReceipt,
 		listAccounts,
 		listTags,
-		updateTransaction
+		updateTransaction,
+		uploadReceipt,
+		updateReceiptTransaction
 	} from '$lib/api/client';
-	import type { Account, Tag, Transaction, TransactionInput } from '$lib/api/types';
+	import type { Account, Receipt, Tag, Transaction, TransactionInput } from '$lib/api/types';
 	import ButtonLink from '$lib/components/ButtonLink.svelte';
 	import Icon from '$lib/components/Icon.svelte';
 	import PageHeader from '$lib/components/PageHeader.svelte';
@@ -27,6 +30,9 @@
 	let editing = $state(false);
 	let saving = $state(false);
 	let deleting = $state(false);
+	let receiptFiles = $state<FileList | null>(null);
+	let receipt = $state<Receipt | null>(null);
+	let receiptLoading = $state(false);
 
 	const account = $derived(
 		transaction ? accounts.find((item) => item.id === transaction?.account_id) : undefined
@@ -46,9 +52,20 @@
 		error = null;
 		notFound = false;
 		editing = false;
+		receipt = null;
 		try {
 			const result = await getTransaction(id);
 			transaction = result;
+			// Load receipt if linked
+			try {
+				receiptLoading = true;
+				const receiptData = await getTransactionReceipt(id);
+				receipt = receiptData;
+			} catch {
+				// No receipt linked or error - that's fine
+			} finally {
+				receiptLoading = false;
+			}
 			try {
 				const [accountList, tagList] = await Promise.all([listAccounts(), listTags()]);
 				accounts = accountList;
@@ -82,12 +99,21 @@
 				notes: input.notes,
 				tag_ids: input.tag_ids
 			});
+			// Upload receipt if selected and link to transaction
+			if (receiptFiles && receiptFiles.length > 0) {
+				const receipt = await uploadReceipt(receiptFiles[0]);
+				await updateReceiptTransaction(receipt.receipt_id, transaction.id);
+			}
 			editing = false;
 		} catch (cause) {
 			actionError = cause instanceof Error ? cause.message : 'The transaction could not be saved.';
 		} finally {
 			saving = false;
 		}
+	}
+
+	function handleReceiptChange(files: FileList | null) {
+		receiptFiles = files;
 	}
 
 	async function remove() {
@@ -194,6 +220,8 @@
 				error={actionError}
 				onSubmit={save}
 				onTagsChange={(next) => (tags = next)}
+				{receiptFiles}
+				onReceiptChange={handleReceiptChange}
 			/>
 		</div>
 	{:else}
@@ -280,9 +308,87 @@
 
 		<section class="mt-6 rounded-card border border-dashed border-line bg-surface p-6">
 			<h2 class="text-base font-semibold tracking-tight">Receipt</h2>
-			<p class="mt-1 text-sm text-ink-muted">
-				No receipt attached. Receipt upload and OCR arrive with the receipt flow.
-			</p>
+			{#if receiptLoading}
+				<p class="mt-1 text-sm text-ink-muted">Loading receipt…</p>
+			{:else if receipt}
+				<div class="mt-4 space-y-3">
+					<div class="flex items-center gap-4">
+						{#if receipt.mime_type.startsWith('image/')}
+							<img
+								src={`/api/v1/receipts/${receipt.id}/file`}
+								alt="Receipt"
+								class="max-h-48 rounded-lg border border-line"
+							/>
+						{/if}
+						<div class="min-w-0 flex-1">
+							<dl class="grid gap-x-4 gap-y-2 text-sm sm:grid-cols-2">
+								<div>
+									<dt class="text-ink-muted">Status</dt>
+									<dd class="mt-0.5 font-medium capitalize">{receipt.ocr_status}</dd>
+								</div>
+								<div>
+									<dt class="text-ink-muted">File size</dt>
+									<dd class="mt-0.5 font-medium">{Math.round(receipt.byte_size / 1024)} KB</dd>
+								</div>
+								<div>
+									<dt class="text-ink-muted">Type</dt>
+									<dd class="mt-0.5 font-medium">{receipt.mime_type}</dd>
+								</div>
+								<div>
+									<dt class="text-ink-muted">Uploaded</dt>
+									<dd class="mt-0.5 font-medium">{formatDate(receipt.created_at)}</dd>
+								</div>
+							</dl>
+						</div>
+					</div>
+					{#if receipt.ocr_text}
+						<div>
+							<dt class="text-ink-muted">OCR Text</dt>
+							<dd
+								class="mt-1.5 rounded-lg bg-surface-muted p-3 font-mono text-sm text-xs whitespace-pre-wrap"
+							>
+								{receipt.ocr_text}
+							</dd>
+						</div>
+					{/if}
+					{#if receipt.ocr_json}
+						<div>
+							<dt class="text-ink-muted">AI Parsed Data</dt>
+							<dd
+								class="mt-1.5 rounded-lg bg-surface-muted p-3 font-mono text-sm text-xs whitespace-pre-wrap"
+							>
+								{receipt.ocr_json}
+							</dd>
+						</div>
+					{/if}
+					<div class="flex gap-2">
+						{#if receipt.ocr_status === 'pending_ai'}
+							<button
+								type="button"
+								class="inline-flex min-h-10 items-center justify-center rounded-xl bg-accent px-4 text-sm font-semibold text-on-accent transition-colors hover:bg-accent-strong"
+								onclick={async () => {
+									if (!receipt) return;
+									try {
+										const { processReceiptAI } = await import('$lib/api/client');
+										const result = await processReceiptAI(receipt.id);
+										receipt = {
+											...receipt,
+											ocr_status: result.ocr_status,
+											ocr_json: result.ocr_json
+										};
+									} catch (e) {
+										console.error(e);
+									}
+								}}
+							>
+								Send to AI for parsing
+							</button>
+						{/if}
+					</div>
+				</div>
+			{:else}
+				<p class="mt-1 text-sm text-ink-muted">No receipt attached.</p>
+			{/if}
 		</section>
 
 		<div class="mt-6 flex flex-wrap items-center justify-between gap-3">

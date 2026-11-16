@@ -243,3 +243,27 @@ export interface WorkspaceInvite {
 	token: string;
 	expires_at: string;
 }
+
+export interface Receipt {
+	id: string;
+	mime_type: string;
+	byte_size: number;
+	sha256: string;
+	ocr_status: 'pending' | 'pending_ai' | 'done' | 'failed';
+	ocr_text: string;
+	ocr_json: string | null;
+	created_at: string;
+}
+
+export interface ReceiptUploadResponse {
+	receipt_id: string;
+	ocr_status: 'pending' | 'pending_ai' | 'done' | 'failed';
+	ocr_text: string;
+	ocr_json: string;
+}
+
+export interface ReceiptProcessAIResponse {
+	receipt_id: string;
+	ocr_status: 'done' | 'failed';
+	ocr_json: string;
+}

@@ -24,7 +24,9 @@
 		cancelLabel = 'Cancel',
 		onCancel,
 		onSubmit,
-		onTagsChange
+		onTagsChange,
+		receiptFiles = null,
+		onReceiptChange
 	}: {
 		accounts: Account[];
 		tags: Tag[];
@@ -36,6 +38,8 @@
 		onCancel?: () => void;
 		onSubmit: (input: TransactionInput) => void | Promise<void>;
 		onTagsChange?: (tags: Tag[]) => void;
+		receiptFiles?: FileList | null;
+		onReceiptChange?: (files: FileList | null) => void;
 	} = $props();
 
 	const accountOptions = $derived(
@@ -254,6 +258,23 @@
 				onSelectedChange={updateSelectedTags}
 				onTagsChange={updateTags}
 			/>
+		</div>
+
+		<div>
+			<label for="transaction-receipt" class="text-sm font-medium">Receipt (optional)</label>
+			<input
+				id="transaction-receipt"
+				type="file"
+				accept="image/jpeg,image/png,image/webp,image/heic,image/heif"
+				class="mt-1.5 w-full rounded-xl border border-line bg-surface px-3 py-2 text-sm outline-none file:mr-4 file:rounded-lg file:border-0 file:bg-accent/10 file:px-4 file:py-2 file:text-sm file:font-medium file:text-accent hover:file:bg-accent/20 focus:border-accent"
+				bind:files={receiptFiles}
+				onchange={() => onReceiptChange?.(receiptFiles)}
+			/>
+			{#if receiptFiles && receiptFiles.length > 0}
+				<p class="mt-1.5 text-xs text-ink-muted">
+					Selected: {receiptFiles[0].name} ({Math.round(receiptFiles[0].size / 1024)} KB)
+				</p>
+			{/if}
 		</div>
 	</section>
 

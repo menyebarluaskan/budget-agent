@@ -87,6 +87,8 @@ complete.
 | T-305 | Audit trail for AI-assisted writes | `[x]` | `feat(audit): instrument draft confirm/reject, receipt upload, and failed auth` |
 | T-305a | Audit service + Log helper + unit test | `[x]` | `feat(audit): instrument draft confirm/reject, receipt upload, and failed auth` |
 | T-305b | Instrument draft confirm/reject, receipt upload, failed auth | `[x]` | `feat(audit): instrument draft confirm/reject, receipt upload, and failed auth` |
+| T-306 | Receipt privacy fix: upload runs Tesseract only; add POST /api/v1/receipts/{id}/process-ai for explicit user consent | `[x]` | `fix(receipts): add explicit user consent before AI processing` |
+| T-307 | Receipt upload UI: file picker in transaction form, receipt display in detail page, AI processing button | `[x]` | `feat(receipts): add receipt upload UI to transaction form and detail page` |
 
 ## Milestone 4 — Deployment and operations
 
@@ -112,15 +114,12 @@ These are recorded as D1–D13 in `docs/TECH_SPEC.md` §16.
 - [x] D5 — Deferred for v1; keep the narrow Funnel webhook design for later.
 - [x] D6 — Approved: Rocky Linux 10.2 (x86_64), Podman 5.8.2, SELinux Enforcing, user `kegiatan` on miniPC, always on, no external drive.
 - [x] D7 — Deferred; local backup now, restic to Cloudflare R2/B2 later.
-
-**Later (D8–D13):**
-
-- [ ] D8 — Currency defaults.
-- [ ] D9 — Offline behavior.
+- [x] D8 — Currency: IDR default, configurable via `DEFAULT_CURRENCY` env var.
+- [x] D9 — Offline: Read-only PWA cache via Workbox (`navigateFallback: '/index.html'`).
 - [x] D10 — MIT License.
 - [x] D11 — GitHub Actions for `menyebarluaskan/budget-agent`; `make check` is the local and CI gate.
-- [ ] D12 — Recommendation engine.
-- [ ] D13 — Receipt privacy.
+- [x] D12 — Deferred to v2: Dashboard charts + budget burn-down provide sufficient insight; deterministic rules not needed for v1.
+- [x] D13 — Receipt privacy: Upload runs Tesseract only; POST /api/v1/receipts/{id}/process-ai requires explicit user consent.
 - [ ] D14 — WhatsApp number-to-workspace mapping (deferred with D5).
 - [x] D15 — Workspace membership and sharing: invite-token, owner/member roles only, no admin for v1.
 

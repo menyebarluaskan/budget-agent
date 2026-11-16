@@ -1026,6 +1026,11 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
+func mustMarshalJSON(v any) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
 func registerAIRoutes(mux *http.ServeMux, opts Options) {
 	mux.HandleFunc("POST /api/v1/ai/parse-transaction", func(w http.ResponseWriter, r *http.Request) {
 		if !opts.AIEnabled {
@@ -1190,37 +1195,180 @@ func registerReceiptRoutes(mux *http.ServeMux, opts Options) {
 		if ocr.Available() && storedPath != "" {
 			rawText = ocr.ExtractText(storedPath)
 		}
-		// AI structuring
-		status := "done"
-		ocrJSON := ""
-		if opts.AIEnabled {
-			if provider, ok := opts.AIProvider.(ai.Provider); ok && provider != nil {
-				var draft ai.ReceiptDraft
-				var derr error
-				if mime == "image/jpeg" || mime == "image/png" || mime == "image/webp" {
-					draft, derr = provider.ExtractReceipt(r.Context(), data, mime)
-				} else if rawText != "" {
-					draft, derr = provider.ParseReceiptText(r.Context(), rawText)
-				}
-				if derr == nil {
-					b, _ := json.Marshal(draft)
-					ocrJSON = string(b)
-				}
+		// Determine initial status: if AI is enabled and image supports vision, mark as pending_ai
+		// Otherwise, if we have tesseract text, mark as done; else pending (no OCR available)
+		status := "pending"
+		if rawText != "" {
+			if opts.AIEnabled && (mime == "image/jpeg" || mime == "image/png" || mime == "image/webp") {
+				status = "pending_ai"
+			} else {
+				status = "done"
 			}
-		}
-		if rawText != "" && ocrJSON == "" {
-			// tesseract-only: store raw text, no structured draft
-			status = "done"
 		}
 		_, _ = opts.DB.ExecContext(r.Context(), `
 			UPDATE receipts SET ocr_status=?, ocr_text=?, ocr_json=? WHERE id=?`,
-			status, rawText, ocrJSON, id)
+			status, rawText, "", id)
 		_ = audit.Log(r.Context(), opts.DB, audit.Entry{WorkspaceID: ws, Actor: "user", Action: "receipt.uploaded", EntityType: "receipt", EntityID: id})
 		writeJSON(w, http.StatusCreated, map[string]any{
 			"receipt_id": id,
 			"ocr_status": status,
 			"ocr_text":   rawText,
+			"ocr_json":   "",
+		})
+	})
+
+	mux.HandleFunc("POST /api/v1/receipts/{id}/process-ai", func(w http.ResponseWriter, r *http.Request) {
+		ws := workspaceID(r)
+		receiptID := r.PathValue("id")
+
+		// Fetch receipt
+		var storedPath, mime, text string
+		err := opts.DB.QueryRowContext(r.Context(), `
+			SELECT stored_path, mime_type, ocr_text FROM receipts WHERE id = ? AND workspace_id = ?`,
+			receiptID, ws).Scan(&storedPath, &mime, &text)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+
+		if !opts.AIEnabled {
+			writeError(w, http.StatusBadRequest, "AI not enabled")
+			return
+		}
+		provider, ok := opts.AIProvider.(ai.Provider)
+		if !ok || provider == nil {
+			writeError(w, http.StatusBadRequest, "AI provider not configured")
+			return
+		}
+
+		var draft ai.ReceiptDraft
+		var derr error
+		if mime == "image/jpeg" || mime == "image/png" || mime == "image/webp" {
+			if storedPath != "" {
+				data, err := os.ReadFile(storedPath)
+				if err != nil {
+					writeError(w, http.StatusInternalServerError, "read receipt file: "+err.Error())
+					return
+				}
+				draft, derr = provider.ExtractReceipt(r.Context(), data, mime)
+			} else {
+				writeError(w, http.StatusBadRequest, "receipt file not available")
+				return
+			}
+		} else if text != "" {
+			draft, derr = provider.ParseReceiptText(r.Context(), text)
+		} else {
+			writeError(w, http.StatusBadRequest, "no image or text available for AI processing")
+			return
+		}
+
+		ocrJSON := ""
+		status := "done"
+		if derr == nil {
+			b, _ := json.Marshal(draft)
+			ocrJSON = string(b)
+		} else {
+			status = "failed"
+		}
+
+		_, _ = opts.DB.ExecContext(r.Context(), `
+			UPDATE receipts SET ocr_status=?, ocr_json=? WHERE id=?`,
+			status, ocrJSON, receiptID)
+		_ = audit.Log(r.Context(), opts.DB, audit.Entry{WorkspaceID: ws, Actor: "user", Action: "receipt.ai_processed", EntityType: "receipt", EntityID: receiptID})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"receipt_id": receiptID,
+			"ocr_status": status,
 			"ocr_json":   ocrJSON,
+		})
+	})
+
+	mux.HandleFunc("PATCH /api/v1/receipts/{id}", func(w http.ResponseWriter, r *http.Request) {
+		ws := workspaceID(r)
+		receiptID := r.PathValue("id")
+
+		var body struct {
+			TransactionID *string `json:"transaction_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+
+		// Verify receipt exists and belongs to workspace
+		var exists bool
+		err := opts.DB.QueryRowContext(r.Context(), `
+			SELECT 1 FROM receipts WHERE id = ? AND workspace_id = ?`,
+			receiptID, ws).Scan(&exists)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+
+		// If transaction_id provided, verify it exists and belongs to workspace
+		if body.TransactionID != nil && *body.TransactionID != "" {
+			var txExists bool
+			err := opts.DB.QueryRowContext(r.Context(), `
+				SELECT 1 FROM transactions WHERE id = ? AND workspace_id = ?`,
+				*body.TransactionID, ws).Scan(&txExists)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "transaction not found")
+				return
+			}
+		}
+
+		_, err = opts.DB.ExecContext(r.Context(), `
+			UPDATE receipts SET transaction_id = ? WHERE id = ?`,
+			body.TransactionID, receiptID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+
+		_ = audit.Log(r.Context(), opts.DB, audit.Entry{
+			WorkspaceID: ws, Actor: "user", Action: "receipt.updated", EntityType: "receipt", EntityID: receiptID,
+			Metadata: map[string]any{"transaction_id": body.TransactionID},
+		})
+		writeJSON(w, http.StatusOK, map[string]any{"receipt_id": receiptID, "transaction_id": body.TransactionID})
+	})
+
+	mux.HandleFunc("GET /api/v1/transactions/{id}/receipt", func(w http.ResponseWriter, r *http.Request) {
+		ws := workspaceID(r)
+		txID := r.PathValue("id")
+
+		// Verify transaction exists and belongs to workspace
+		var txExists bool
+		err := opts.DB.QueryRowContext(r.Context(), `
+			SELECT 1 FROM transactions WHERE id = ? AND workspace_id = ?`,
+			txID, ws).Scan(&txExists)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "transaction not found")
+			return
+		}
+
+		// Find receipt linked to this transaction
+		var receiptID, storedPath, mime, sha, status, text, ocrjson, created string
+		var size int
+		err = opts.DB.QueryRowContext(r.Context(), `
+			SELECT id, stored_path, mime_type, byte_size, sha256, ocr_status, ocr_text, ocr_json, created_at
+			FROM receipts WHERE transaction_id = ? AND workspace_id = ?`,
+			txID, ws).Scan(&receiptID, &storedPath, &mime, &size, &sha, &status, &text, &ocrjson, &created)
+		if err != nil {
+			if err == sql.ErrNoRows {
+				writeError(w, http.StatusNotFound, "no receipt linked to this transaction")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id":         receiptID,
+			"mime_type":  mime,
+			"byte_size":  size,
+			"sha256":     sha,
+			"ocr_status": status,
+			"ocr_text":   text,
+			"ocr_json":   ocrjson,
+			"created_at": created,
 		})
 	})
 
@@ -1246,6 +1394,36 @@ func registerReceiptRoutes(mux *http.ServeMux, opts Options) {
 			"ocr_json":   ocrjson,
 			"created_at": created,
 		})
+	})
+
+	mux.HandleFunc("GET /api/v1/receipts/{id}/file", func(w http.ResponseWriter, r *http.Request) {
+		ws := workspaceID(r)
+		receiptID := r.PathValue("id")
+
+		var storedPath, mime string
+		err := opts.DB.QueryRowContext(r.Context(), `
+			SELECT stored_path, mime_type FROM receipts WHERE id = ? AND workspace_id = ?`,
+			receiptID, ws).Scan(&storedPath, &mime)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+
+		if storedPath == "" {
+			writeError(w, http.StatusNotFound, "file not available")
+			return
+		}
+
+		data, err := os.ReadFile(storedPath)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "file not found")
+			return
+		}
+
+		w.Header().Set("Content-Type", mime)
+		w.Header().Set("Cache-Control", "private, max-age=3600")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
 	})
 }
 

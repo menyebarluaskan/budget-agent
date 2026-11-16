@@ -2,7 +2,13 @@
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { onMount } from 'svelte';
-	import { createTransaction, listAccounts, listTags } from '$lib/api/client';
+	import {
+		createTransaction,
+		listAccounts,
+		listTags,
+		uploadReceipt,
+		updateReceiptTransaction
+	} from '$lib/api/client';
 	import type { Account, Tag, TransactionInput } from '$lib/api/types';
 	import ButtonLink from '$lib/components/ButtonLink.svelte';
 	import EmptyState from '$lib/components/EmptyState.svelte';
@@ -14,6 +20,7 @@
 	let loading = $state(true);
 	let saving = $state(false);
 	let error = $state<string | null>(null);
+	let receiptFiles = $state<FileList | null>(null);
 
 	async function load() {
 		loading = true;
@@ -34,12 +41,21 @@
 		error = null;
 		try {
 			const created = await createTransaction(input);
+			// Upload receipt if selected and link to transaction
+			if (receiptFiles && receiptFiles.length > 0) {
+				const receipt = await uploadReceipt(receiptFiles[0]);
+				await updateReceiptTransaction(receipt.receipt_id, created.id);
+			}
 			await goto(resolve('/transactions/[id]', { id: created.id }));
 		} catch (cause) {
 			error = cause instanceof Error ? cause.message : 'The transaction could not be saved.';
 		} finally {
 			saving = false;
 		}
+	}
+
+	function handleReceiptChange(files: FileList | null) {
+		receiptFiles = files;
 	}
 
 	onMount(() => {
@@ -92,6 +108,8 @@
 			{error}
 			onSubmit={save}
 			onTagsChange={(next) => (tags = next)}
+			{receiptFiles}
+			onReceiptChange={handleReceiptChange}
 		/>
 	</div>
 {/if}
