@@ -43,6 +43,9 @@ type Config struct {
 	WhatsAppPhoneNumberID  string
 	WhatsAppAllowedNumbers []string
 
+	TelegramBotToken       string
+	TelegramAllowedUserIDs []string
+
 	DefaultCurrency string
 	Timezone        string
 	LogLevel        slog.Level
@@ -152,6 +155,9 @@ func LoadFrom(getenv func(string) string) (Config, error) {
 			return Config{}, fmt.Errorf("WHATSAPP_ALLOWED_NUMBERS is required when WHATSAPP_ENABLED is true")
 		}
 	}
+
+	cfg.TelegramBotToken = getenv("TELEGRAM_BOT_TOKEN")
+	cfg.TelegramAllowedUserIDs = splitCSV(read("TELEGRAM_ALLOWED_USER_IDS"))
 
 	return cfg, nil
 }

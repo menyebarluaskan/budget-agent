@@ -25,6 +25,7 @@ import (
 	"budget-agent/internal/config"
 	"budget-agent/internal/db"
 	"budget-agent/internal/httpapi"
+	"budget-agent/internal/telegram"
 )
 
 const shutdownTimeout = 10 * time.Second
@@ -121,6 +122,13 @@ func run() error {
 
 	aiProvider, aiEnabled := ai.NewFromConfig(cfg.AIEnabled, cfg.AIBaseURL, cfg.AIAPIKey, cfg.AIModel, cfg.AIVisionModel, cfg.AITimeout)
 
+	// Get workspace ID for Telegram bot (use default workspace)
+	var workspaceID string
+	_ = database.QueryRowContext(context.Background(), `SELECT id FROM workspaces WHERE name = 'default'`).Scan(&workspaceID)
+	if workspaceID == "" {
+		workspaceID = "default" // fallback
+	}
+
 	ready := func(ctx context.Context) error { return database.PingContext(ctx) }
 	server := &http.Server{
 		Addr: cfg.Addr,
@@ -149,6 +157,21 @@ func run() error {
 		logger.Info("listening", "addr", cfg.Addr)
 		errCh <- server.ListenAndServe()
 	}()
+
+	// Start Telegram bot if configured
+	if cfg.TelegramBotToken != "" {
+		tgBot, err := telegram.NewBot(cfg, aiProvider, database, workspaceID)
+		if err != nil {
+			logger.Warn("Telegram bot init failed", "error", err)
+		} else {
+			go func() {
+				logger.Info("Telegram bot starting")
+				if err := tgBot.Start(ctx); err != nil && err != context.Canceled {
+					logger.Error("Telegram bot error", "error", err)
+				}
+			}()
+		}
+	}
 
 	select {
 	case err := <-errCh:

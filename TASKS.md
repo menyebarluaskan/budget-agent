@@ -89,6 +89,7 @@ complete.
 | T-305b | Instrument draft confirm/reject, receipt upload, failed auth | `[x]` | `feat(audit): instrument draft confirm/reject, receipt upload, and failed auth` |
 | T-306 | Receipt privacy fix: upload runs Tesseract only; add POST /api/v1/receipts/{id}/process-ai for explicit user consent | `[x]` | `fix(receipts): add explicit user consent before AI processing` |
 | T-307 | Receipt upload UI: file picker in transaction form, receipt display in detail page, AI processing button | `[x]` | `feat(receipts): add receipt upload UI to transaction form and detail page` |
+| T-308 | Telegram Bot integration with long polling, transaction parsing, receipt upload | `[x]` | `feat(telegram): add Telegram bot with long polling, AI parsing, receipt OCR` |
 
 ## Milestone 4 — Deployment and operations
 
