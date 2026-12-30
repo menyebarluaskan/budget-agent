@@ -23,7 +23,7 @@
 		{ value: '-amount_minor', label: 'Largest amount' },
 		{ value: 'amount_minor', label: 'Smallest amount' }
 	];
-	const sourceOptions = ['manual', 'whatsapp', 'mcp', 'receipt', 'import'];
+	const sourceOptions = ['manual', 'whatsapp', 'telegram', 'mcp', 'receipt', 'import'];
 
 	let accounts = $state<Account[]>([]);
 	let tags = $state<Tag[]>([]);
@@ -45,21 +45,24 @@
 	let type = $state('');
 	let includeTransfers = $state(false);
 	let sort = $state<TransactionSort>('-occurred_at');
+	let filtersOpen = $state(false);
 
 	const accountNames = $derived(new Map(accounts.map((account) => [account.id, account.name])));
 	const accountCurrencies = $derived(
 		new Map(accounts.map((account) => [account.id, account.currency]))
 	);
 	const tagLookup = $derived(new Map(tags.map((tag) => [tag.id, tag])));
-	const hasActiveFilters = $derived.by(() => {
+	const activeFilterCount = $derived.by(() => {
 		const params = page.url.searchParams;
-		return (
-			['account', 'tag', 'from', 'to', 'q', 'source', 'type', 'transfers'].some((key) =>
-				params.has(key)
-			) ||
-			(params.has('sort') && params.get('sort') !== '-occurred_at')
-		);
+		let count = ['account', 'tag', 'from', 'to', 'q', 'source', 'type', 'transfers'].filter((key) =>
+			params.has(key)
+		).length;
+		if (params.has('sort') && params.get('sort') !== '-occurred_at') {
+			count += 1;
+		}
+		return count;
 	});
+	const hasActiveFilters = $derived(activeFilterCount > 0);
 
 	function syncFromURL() {
 		const params = page.url.searchParams;
@@ -155,6 +158,7 @@
 
 	function applyFilters(event: SubmitEvent) {
 		event.preventDefault();
+		filtersOpen = false;
 		const params = new SvelteURLSearchParams();
 		if (accountID) params.set('account', accountID);
 		if (tagID) params.set('tag', tagID);
@@ -174,6 +178,7 @@
 	}
 
 	function clearFilters() {
+		filtersOpen = false;
 		void goto(resolve('/transactions'));
 	}
 
@@ -196,145 +201,184 @@
 	});
 </script>
 
+<svelte:window
+	onkeydown={(event) => {
+		if (event.key === 'Escape' && filtersOpen) {
+			filtersOpen = false;
+		}
+	}}
+/>
+
 <PageHeader title="Transactions" description="Search and filter spending, income, and transfers.">
 	{#snippet actions()}
+		<button
+			type="button"
+			aria-expanded={filtersOpen}
+			aria-controls="transaction-filters-panel"
+			class="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl border border-line bg-surface px-4 text-sm font-semibold text-ink transition-colors hover:bg-surface-muted"
+			onclick={() => (filtersOpen = !filtersOpen)}
+		>
+			<Icon name="filter" class="size-4" />
+			<span>Filters</span>
+			{#if activeFilterCount > 0}
+				<span
+					class="inline-flex min-w-5 items-center justify-center rounded-full bg-accent px-1.5 py-0.5 text-xs font-semibold text-on-accent tabular-nums"
+				>
+					{activeFilterCount}
+				</span>
+			{/if}
+		</button>
 		<ButtonLink href="/transactions/new">Add transaction</ButtonLink>
 	{/snippet}
 </PageHeader>
 
-<form
-	class="mt-6 rounded-card border border-line bg-surface p-4 shadow-card sm:p-5"
-	aria-label="Transaction filters"
-	onsubmit={applyFilters}
->
-	<div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-		<div class="sm:col-span-2">
-			<label for="filter-q" class="text-sm font-medium">Search</label>
-			<input
-				id="filter-q"
-				type="search"
-				class="mt-1.5 min-h-11 w-full rounded-xl border border-line bg-surface px-3 text-sm outline-none placeholder:text-ink-muted focus:border-accent"
-				placeholder="Description or notes"
-				bind:value={q}
-			/>
-		</div>
-
-		<div>
-			<label for="filter-account" class="text-sm font-medium">Account</label>
-			<select
-				id="filter-account"
-				class="mt-1.5 min-h-11 w-full rounded-xl border border-line bg-surface px-3 text-sm outline-none focus:border-accent"
-				bind:value={accountID}
-			>
-				<option value="">All accounts</option>
-				{#each accounts as account (account.id)}
-					<option value={account.id}>{account.name}</option>
-				{/each}
-			</select>
-		</div>
-
-		<div>
-			<label for="filter-tag" class="text-sm font-medium">Tag</label>
-			<select
-				id="filter-tag"
-				class="mt-1.5 min-h-11 w-full rounded-xl border border-line bg-surface px-3 text-sm outline-none focus:border-accent"
-				bind:value={tagID}
-			>
-				<option value="">All tags</option>
-				{#each tags as tag (tag.id)}
-					<option value={tag.id}>{tag.name}</option>
-				{/each}
-			</select>
-		</div>
-
-		<div>
-			<label for="filter-from" class="text-sm font-medium">From</label>
-			<input
-				id="filter-from"
-				type="date"
-				class="mt-1.5 min-h-11 w-full rounded-xl border border-line bg-surface px-3 text-sm outline-none focus:border-accent"
-				bind:value={from}
-			/>
-		</div>
-
-		<div>
-			<label for="filter-to" class="text-sm font-medium">To</label>
-			<input
-				id="filter-to"
-				type="date"
-				class="mt-1.5 min-h-11 w-full rounded-xl border border-line bg-surface px-3 text-sm outline-none focus:border-accent"
-				bind:value={to}
-			/>
-		</div>
-
-		<div>
-			<label for="filter-type" class="text-sm font-medium">Type</label>
-			<select
-				id="filter-type"
-				class="mt-1.5 min-h-11 w-full rounded-xl border border-line bg-surface px-3 text-sm outline-none focus:border-accent"
-				bind:value={type}
-			>
-				<option value="">All amounts</option>
-				<option value="spending">Spending</option>
-				<option value="income">Income</option>
-			</select>
-		</div>
-
-		<div>
-			<label for="filter-source" class="text-sm font-medium">Source</label>
-			<select
-				id="filter-source"
-				class="mt-1.5 min-h-11 w-full rounded-xl border border-line bg-surface px-3 text-sm outline-none focus:border-accent"
-				bind:value={source}
-			>
-				<option value="">All sources</option>
-				{#each sourceOptions as option (option)}
-					<option value={option}>{option}</option>
-				{/each}
-			</select>
-		</div>
-
-		<div>
-			<label for="filter-sort" class="text-sm font-medium">Sort</label>
-			<select
-				id="filter-sort"
-				class="mt-1.5 min-h-11 w-full rounded-xl border border-line bg-surface px-3 text-sm outline-none focus:border-accent"
-				bind:value={sort}
-			>
-				{#each sortOptions as option (option.value)}
-					<option value={option.value}>{option.label}</option>
-				{/each}
-			</select>
-		</div>
-
-		<label class="flex min-h-11 items-center gap-2 self-end text-sm font-medium">
-			<input
-				type="checkbox"
-				class="size-4 accent-[var(--token-accent)]"
-				bind:checked={includeTransfers}
-			/>
-			Include transfers
-		</label>
-	</div>
-
-	<div class="mt-4 flex flex-wrap items-center gap-2">
-		<button
-			type="submit"
-			class="inline-flex min-h-11 items-center justify-center rounded-xl bg-accent px-5 text-sm font-semibold text-on-accent transition-colors hover:bg-accent-strong"
-		>
-			Apply filters
-		</button>
-		{#if hasActiveFilters}
+{#if filtersOpen}
+	<form
+		id="transaction-filters-panel"
+		class="mt-6 rounded-card border border-line bg-surface p-4 shadow-card sm:p-5"
+		aria-label="Transaction filters"
+		onsubmit={applyFilters}
+	>
+		<div class="mb-4 flex items-center justify-between gap-2">
+			<h2 class="text-sm font-semibold">Search &amp; filters</h2>
 			<button
 				type="button"
-				class="inline-flex min-h-11 items-center justify-center rounded-xl border border-line bg-surface px-4 text-sm font-semibold text-ink transition-colors hover:bg-surface-muted"
-				onclick={clearFilters}
+				class="inline-flex min-h-9 items-center justify-center rounded-xl border border-line bg-surface px-3 text-xs font-semibold text-ink transition-colors hover:bg-surface-muted"
+				onclick={() => (filtersOpen = false)}
 			>
-				Clear
+				Close
 			</button>
-		{/if}
-	</div>
-</form>
+		</div>
+
+		<div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+			<div class="sm:col-span-2">
+				<label for="filter-q" class="text-sm font-medium">Search</label>
+				<input
+					id="filter-q"
+					type="search"
+					class="mt-1.5 min-h-11 w-full rounded-xl border border-line bg-surface px-3 text-sm outline-none placeholder:text-ink-muted focus:border-accent"
+					placeholder="Description or notes"
+					bind:value={q}
+				/>
+			</div>
+
+			<div>
+				<label for="filter-account" class="text-sm font-medium">Account</label>
+				<select
+					id="filter-account"
+					class="mt-1.5 min-h-11 w-full rounded-xl border border-line bg-surface px-3 text-sm outline-none focus:border-accent"
+					bind:value={accountID}
+				>
+					<option value="">All accounts</option>
+					{#each accounts as account (account.id)}
+						<option value={account.id}>{account.name}</option>
+					{/each}
+				</select>
+			</div>
+
+			<div>
+				<label for="filter-tag" class="text-sm font-medium">Tag</label>
+				<select
+					id="filter-tag"
+					class="mt-1.5 min-h-11 w-full rounded-xl border border-line bg-surface px-3 text-sm outline-none focus:border-accent"
+					bind:value={tagID}
+				>
+					<option value="">All tags</option>
+					{#each tags as tag (tag.id)}
+						<option value={tag.id}>{tag.name}</option>
+					{/each}
+				</select>
+			</div>
+
+			<div>
+				<label for="filter-from" class="text-sm font-medium">From</label>
+				<input
+					id="filter-from"
+					type="date"
+					class="mt-1.5 min-h-11 w-full rounded-xl border border-line bg-surface px-3 text-sm outline-none focus:border-accent"
+					bind:value={from}
+				/>
+			</div>
+
+			<div>
+				<label for="filter-to" class="text-sm font-medium">To</label>
+				<input
+					id="filter-to"
+					type="date"
+					class="mt-1.5 min-h-11 w-full rounded-xl border border-line bg-surface px-3 text-sm outline-none focus:border-accent"
+					bind:value={to}
+				/>
+			</div>
+
+			<div>
+				<label for="filter-type" class="text-sm font-medium">Type</label>
+				<select
+					id="filter-type"
+					class="mt-1.5 min-h-11 w-full rounded-xl border border-line bg-surface px-3 text-sm outline-none focus:border-accent"
+					bind:value={type}
+				>
+					<option value="">All amounts</option>
+					<option value="spending">Spending</option>
+					<option value="income">Income</option>
+				</select>
+			</div>
+
+			<div>
+				<label for="filter-source" class="text-sm font-medium">Source</label>
+				<select
+					id="filter-source"
+					class="mt-1.5 min-h-11 w-full rounded-xl border border-line bg-surface px-3 text-sm outline-none focus:border-accent"
+					bind:value={source}
+				>
+					<option value="">All sources</option>
+					{#each sourceOptions as option (option)}
+						<option value={option}>{option}</option>
+					{/each}
+				</select>
+			</div>
+
+			<div>
+				<label for="filter-sort" class="text-sm font-medium">Sort</label>
+				<select
+					id="filter-sort"
+					class="mt-1.5 min-h-11 w-full rounded-xl border border-line bg-surface px-3 text-sm outline-none focus:border-accent"
+					bind:value={sort}
+				>
+					{#each sortOptions as option (option.value)}
+						<option value={option.value}>{option.label}</option>
+					{/each}
+				</select>
+			</div>
+
+			<label class="flex min-h-11 items-center gap-2 self-end text-sm font-medium">
+				<input
+					type="checkbox"
+					class="size-4 accent-[var(--token-accent)]"
+					bind:checked={includeTransfers}
+				/>
+				Include transfers
+			</label>
+		</div>
+
+		<div class="mt-4 flex flex-wrap items-center gap-2">
+			<button
+				type="submit"
+				class="inline-flex min-h-11 items-center justify-center rounded-xl bg-accent px-5 text-sm font-semibold text-on-accent transition-colors hover:bg-accent-strong"
+			>
+				Apply filters
+			</button>
+			{#if hasActiveFilters}
+				<button
+					type="button"
+					class="inline-flex min-h-11 items-center justify-center rounded-xl border border-line bg-surface px-4 text-sm font-semibold text-ink transition-colors hover:bg-surface-muted"
+					onclick={clearFilters}
+				>
+					Clear
+				</button>
+			{/if}
+		</div>
+	</form>
+{/if}
 
 <p class="sr-only" role="status">
 	{loading ? 'Loading transactions' : `${transactions.length} transactions shown`}
@@ -389,7 +433,18 @@
 			<h2 id="transaction-results" class="text-base font-semibold tracking-tight">
 				{hasActiveFilters ? 'Filtered transactions' : 'All transactions'}
 			</h2>
-			<p class="text-xs text-ink-muted">{transactions.length} shown</p>
+			<div class="flex items-center gap-3">
+				{#if hasActiveFilters && !filtersOpen}
+					<button
+						type="button"
+						class="text-xs font-semibold text-accent hover:underline"
+						onclick={clearFilters}
+					>
+						Clear filters
+					</button>
+				{/if}
+				<p class="text-xs text-ink-muted">{transactions.length} shown</p>
+			</div>
 		</div>
 
 		<div class="overflow-hidden rounded-card border border-line bg-surface shadow-card">
