@@ -164,6 +164,7 @@ integer in the currency's minor unit (for example, cents).
 | `type` | TEXT | `wallet`, `savings`, or `credit` |
 | `currency` | TEXT | ISO 4217, three uppercase letters |
 | `opening_balance_minor` | INTEGER | Signed; existing credit debt is negative |
+| `credit_limit_minor` | INTEGER | Nullable; positive minor units for `credit` accounts only |
 | `archived` | INTEGER | 0/1 |
 | `created_at`, `updated_at` | TEXT | UTC |
 

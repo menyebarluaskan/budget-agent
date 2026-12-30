@@ -33,6 +33,10 @@
 			type: (account?.type ?? 'wallet') as AccountType,
 			currency,
 			openingBalance: account ? formatMinorForInput(account.opening_balance_minor, digits) : '0',
+			creditLimit:
+				account?.credit_limit_minor != null
+					? formatMinorForInput(account.credit_limit_minor, digits)
+					: '',
 			archived: account?.archived ?? false
 		};
 	});
@@ -41,6 +45,7 @@
 	let type = $state<AccountType>(initial.type);
 	let currency = $state(initial.currency);
 	let openingBalance = $state(initial.openingBalance);
+	let creditLimit = $state(initial.creditLimit);
 	let archived = $state(initial.archived);
 	let localError = $state<string | null>(null);
 
@@ -51,6 +56,14 @@
 	const parsedBalance = $derived(parseMoneyToMinor(openingBalance || '0', digits));
 	const preview = $derived(
 		parsedBalance === null ? null : formatMoney(parsedBalance, normalizedCurrency || 'IDR')
+	);
+	const parsedCreditLimit = $derived(
+		creditLimit.trim() === '' ? undefined : parseMoneyToMinor(creditLimit, digits)
+	);
+	const creditLimitPreview = $derived(
+		parsedCreditLimit != null && parsedCreditLimit > 0
+			? formatMoney(parsedCreditLimit, normalizedCurrency || 'IDR')
+			: null
 	);
 	const visibleError = $derived(localError ?? error);
 
@@ -69,21 +82,38 @@
 			localError = `Enter an opening balance with at most ${digits} decimal places.`;
 			return;
 		}
+		if (
+			type === 'credit' &&
+			creditLimit.trim() !== '' &&
+			(parsedCreditLimit === null || parsedCreditLimit === undefined || parsedCreditLimit < 0)
+		) {
+			localError = `Enter a non-negative credit limit with at most ${digits} decimal places.`;
+			return;
+		}
 
 		if (account) {
-			await onSubmit({
+			const update: AccountUpdate = {
 				name: name.trim(),
 				archived,
 				opening_balance_minor: parsedBalance
-			});
+			};
+			if (type === 'credit') {
+				update.credit_limit_minor =
+					parsedCreditLimit && parsedCreditLimit > 0 ? parsedCreditLimit : null;
+			}
+			await onSubmit(update);
 			return;
 		}
-		await onSubmit({
+		const input: AccountInput = {
 			name: name.trim(),
 			type,
 			currency: normalizedCurrency,
 			opening_balance_minor: parsedBalance
-		});
+		};
+		if (type === 'credit' && parsedCreditLimit && parsedCreditLimit > 0) {
+			input.credit_limit_minor = parsedCreditLimit;
+		}
+		await onSubmit(input);
 	}
 </script>
 
@@ -167,6 +197,29 @@
 			{/if}
 		</p>
 	</div>
+
+	{#if type === 'credit'}
+		<div>
+			<label for="account-credit-limit" class="text-sm font-medium">Credit limit (optional)</label>
+			<input
+				id="account-credit-limit"
+				name="credit_limit"
+				type="text"
+				inputmode="decimal"
+				autocomplete="off"
+				class="mt-1.5 min-h-11 w-full rounded-xl border border-line bg-surface px-3 text-base tabular-nums outline-none placeholder:text-ink-muted focus:border-accent"
+				placeholder="0"
+				bind:value={creditLimit}
+			/>
+			<p class="mt-1.5 min-h-5 text-xs text-ink-muted" aria-live="polite">
+				{#if creditLimitPreview}
+					{creditLimitPreview}
+				{:else}
+					Optional revolving credit limit for utilization tracking.
+				{/if}
+			</p>
+		</div>
+	{/if}
 
 	{#if editing}
 		<label class="flex items-center gap-2 text-sm font-medium">

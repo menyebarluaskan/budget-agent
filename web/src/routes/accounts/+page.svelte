@@ -100,6 +100,39 @@
 							{formatMoney(account.balance_minor, account.currency)}
 						</p>
 					</div>
+					{#if account.type === 'credit' && account.credit_limit_minor != null && account.credit_limit_minor > 0}
+						{@const limit = account.credit_limit_minor}
+						{@const used = Math.max(0, -account.balance_minor)}
+						{@const available = limit + account.balance_minor}
+						{@const pct = Math.round((used / limit) * 100)}
+						{@const barWidth = Math.min(100, Math.max(0, (used / limit) * 100))}
+						<div class="mt-3">
+							<div
+								class="h-2 w-full overflow-hidden rounded-full bg-surface-muted"
+								role="progressbar"
+								aria-valuenow={pct}
+								aria-valuemin={0}
+								aria-valuemax={100}
+								aria-label="Credit utilization"
+							>
+								<div
+									class={`h-full rounded-full transition-all ${pct >= 90 ? 'bg-negative' : 'bg-accent'}`}
+									style={`width: ${barWidth}%`}
+								></div>
+							</div>
+							<div
+								class="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-xs text-ink-muted tabular-nums"
+							>
+								<span>
+									Used {formatMoney(used, account.currency)} / {formatMoney(
+										limit,
+										account.currency
+									)} ({pct}%)
+								</span>
+								<span>Available {formatMoney(available, account.currency)}</span>
+							</div>
+						</div>
+					{/if}
 					<div class="mt-3 flex flex-wrap gap-2">
 						<ButtonLink href={`/accounts/${account.id}`} variant="secondary">Edit</ButtonLink>
 						<button

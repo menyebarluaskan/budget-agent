@@ -17,6 +17,7 @@ type Account struct {
 	Type                string `json:"type"`
 	Currency            string `json:"currency"`
 	OpeningBalanceMinor int64  `json:"opening_balance_minor"`
+	CreditLimitMinor    *int64 `json:"credit_limit_minor,omitempty"`
 	Archived            bool   `json:"archived"`
 	CreatedAt           string `json:"created_at"`
 	UpdatedAt           string `json:"updated_at"`
@@ -29,12 +30,15 @@ type CreateInput struct {
 	Type                string
 	Currency            string
 	OpeningBalanceMinor int64
+	CreditLimitMinor    *int64
 }
 
 type UpdateInput struct {
-	Name                *string
-	Archived            *bool
-	OpeningBalanceMinor *int64
+	Name                  *string
+	Archived              *bool
+	OpeningBalanceMinor   *int64
+	CreditLimitMinor      *int64
+	ClearCreditLimitMinor bool
 }
 
 type Service struct {
@@ -48,7 +52,7 @@ func nowUTC() string { return time.Now().UTC().Format(time.RFC3339) }
 func (s *Service) List(ctx context.Context, workspaceID string) ([]Account, error) {
 	var out []Account
 	rows2, err := s.db.QueryContext(ctx, `
-		SELECT a.id, a.workspace_id, a.name, a.type, a.currency, a.opening_balance_minor, a.archived, a.created_at, a.updated_at
+		SELECT a.id, a.workspace_id, a.name, a.type, a.currency, a.opening_balance_minor, a.credit_limit_minor, a.archived, a.created_at, a.updated_at
 		FROM accounts a
 		WHERE a.workspace_id = ?
 		ORDER BY a.created_at`, workspaceID)
@@ -59,8 +63,13 @@ func (s *Service) List(ctx context.Context, workspaceID string) ([]Account, erro
 	for rows2.Next() {
 		var a Account
 		var archived int
-		if err := rows2.Scan(&a.ID, &a.WorkspaceID, &a.Name, &a.Type, &a.Currency, &a.OpeningBalanceMinor, &archived, &a.CreatedAt, &a.UpdatedAt); err != nil {
+		var limit sql.NullInt64
+		if err := rows2.Scan(&a.ID, &a.WorkspaceID, &a.Name, &a.Type, &a.Currency, &a.OpeningBalanceMinor, &limit, &archived, &a.CreatedAt, &a.UpdatedAt); err != nil {
 			return nil, err
+		}
+		if limit.Valid {
+			v := limit.Int64
+			a.CreditLimitMinor = &v
 		}
 		a.Archived = archived == 1
 		out = append(out, a)
@@ -100,15 +109,20 @@ func (s *Service) balance(ctx context.Context, accountID string, opening int64) 
 func (s *Service) Get(ctx context.Context, workspaceID, id string) (Account, error) {
 	var a Account
 	var archived int
+	var limit sql.NullInt64
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, workspace_id, name, type, currency, opening_balance_minor, archived, created_at, updated_at
+		SELECT id, workspace_id, name, type, currency, opening_balance_minor, credit_limit_minor, archived, created_at, updated_at
 		FROM accounts WHERE id = ? AND workspace_id = ?`, id, workspaceID).Scan(
-		&a.ID, &a.WorkspaceID, &a.Name, &a.Type, &a.Currency, &a.OpeningBalanceMinor, &archived, &a.CreatedAt, &a.UpdatedAt)
+		&a.ID, &a.WorkspaceID, &a.Name, &a.Type, &a.Currency, &a.OpeningBalanceMinor, &limit, &archived, &a.CreatedAt, &a.UpdatedAt)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Account{}, ErrNotFound
 		}
 		return Account{}, err
+	}
+	if limit.Valid {
+		v := limit.Int64
+		a.CreditLimitMinor = &v
 	}
 	a.Archived = archived == 1
 	bal, err := s.balance(ctx, a.ID, a.OpeningBalanceMinor)
@@ -132,11 +146,23 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (Account, error) {
 	if len(in.Currency) != 3 {
 		return Account{}, fmt.Errorf("invalid currency")
 	}
+	var creditLimit any
+	if in.CreditLimitMinor != nil {
+		if in.Type != "credit" {
+			return Account{}, fmt.Errorf("credit_limit_minor is only allowed for credit accounts")
+		}
+		if *in.CreditLimitMinor < 0 {
+			return Account{}, fmt.Errorf("credit_limit_minor must not be negative")
+		}
+		if *in.CreditLimitMinor > 0 {
+			creditLimit = *in.CreditLimitMinor
+		}
+	}
 	id := uuid.NewString()
 	now := nowUTC()
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO accounts (id, workspace_id, name, type, currency, opening_balance_minor, archived, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,0,?,?)`, id, in.WorkspaceID, in.Name, in.Type, in.Currency, in.OpeningBalanceMinor, now, now)
+		INSERT INTO accounts (id, workspace_id, name, type, currency, opening_balance_minor, credit_limit_minor, archived, created_at, updated_at)
+		VALUES (?,?,?,?,?,?,?,0,?,?)`, id, in.WorkspaceID, in.Name, in.Type, in.Currency, in.OpeningBalanceMinor, creditLimit, now, now)
 	if err != nil {
 		return Account{}, err
 	}
@@ -157,14 +183,34 @@ func (s *Service) Update(ctx context.Context, workspaceID, id string, in UpdateI
 	if in.OpeningBalanceMinor != nil {
 		a.OpeningBalanceMinor = *in.OpeningBalanceMinor
 	}
+	if in.ClearCreditLimitMinor {
+		a.CreditLimitMinor = nil
+	} else if in.CreditLimitMinor != nil {
+		if a.Type != "credit" {
+			return Account{}, fmt.Errorf("credit_limit_minor is only allowed for credit accounts")
+		}
+		if *in.CreditLimitMinor < 0 {
+			return Account{}, fmt.Errorf("credit_limit_minor must not be negative")
+		}
+		if *in.CreditLimitMinor == 0 {
+			a.CreditLimitMinor = nil
+		} else {
+			v := *in.CreditLimitMinor
+			a.CreditLimitMinor = &v
+		}
+	}
+	var creditLimit any
+	if a.CreditLimitMinor != nil {
+		creditLimit = *a.CreditLimitMinor
+	}
 	archived := 0
 	if a.Archived {
 		archived = 1
 	}
 	now := nowUTC()
 	_, err = s.db.ExecContext(ctx, `
-		UPDATE accounts SET name=?, archived=?, opening_balance_minor=?, updated_at=? WHERE id=? AND workspace_id=?`,
-		a.Name, archived, a.OpeningBalanceMinor, now, id, workspaceID)
+		UPDATE accounts SET name=?, archived=?, opening_balance_minor=?, credit_limit_minor=?, updated_at=? WHERE id=? AND workspace_id=?`,
+		a.Name, archived, a.OpeningBalanceMinor, creditLimit, now, id, workspaceID)
 	if err != nil {
 		return Account{}, err
 	}

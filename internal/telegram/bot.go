@@ -882,10 +882,17 @@ func (b *Bot) formatAccounts(ctx context.Context, wsID string) (string, error) {
 		if a.Archived {
 			continue
 		}
-		lines = append(lines, fmt.Sprintf("• %s (%s): %s",
+		line := fmt.Sprintf("• %s (%s): %s",
 			escapeMarkdown(a.Name),
 			escapeMarkdown(a.Type),
-			escapeMarkdown(formatMoney(a.BalanceMinor, a.Currency, false))))
+			escapeMarkdown(formatMoney(a.BalanceMinor, a.Currency, false)))
+		if a.Type == "credit" && a.CreditLimitMinor != nil && *a.CreditLimitMinor > 0 {
+			avail := *a.CreditLimitMinor + a.BalanceMinor
+			line += fmt.Sprintf(" (limit %s, avail %s)",
+				escapeMarkdown(formatMoney(*a.CreditLimitMinor, a.Currency, false)),
+				escapeMarkdown(formatMoney(avail, a.Currency, false)))
+		}
+		lines = append(lines, line)
 	}
 	if len(lines) == 0 {
 		return "No active accounts found.", nil

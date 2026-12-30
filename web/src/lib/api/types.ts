@@ -7,6 +7,7 @@ export interface Account {
 	type: 'wallet' | 'savings' | 'credit';
 	currency: string;
 	opening_balance_minor: number;
+	credit_limit_minor?: number | null;
 	archived: boolean;
 	created_at: string;
 	updated_at: string;
@@ -28,7 +29,7 @@ export interface TagInput {
 
 export type TagUpdate = Partial<TagInput>;
 
-export type TransactionSource = 'manual' | 'whatsapp' | 'mcp' | 'receipt' | 'import';
+export type TransactionSource = 'manual' | 'whatsapp' | 'telegram' | 'mcp' | 'receipt' | 'import';
 
 export interface Transaction {
 	id: string;
@@ -93,12 +94,14 @@ export interface AccountInput {
 	type: AccountType;
 	currency: string;
 	opening_balance_minor: number;
+	credit_limit_minor?: number | null;
 }
 
 export interface AccountUpdate {
 	name?: string;
 	archived?: boolean;
 	opening_balance_minor?: number;
+	credit_limit_minor?: number | null;
 }
 
 export interface TransferInput {

@@ -256,6 +256,7 @@ func registerAccountRoutes(mux *http.ServeMux, svc *accounts.Service) {
 			Type                string `json:"type"`
 			Currency            string `json:"currency"`
 			OpeningBalanceMinor int64  `json:"opening_balance_minor"`
+			CreditLimitMinor    *int64 `json:"credit_limit_minor"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid json")
@@ -271,6 +272,7 @@ func registerAccountRoutes(mux *http.ServeMux, svc *accounts.Service) {
 			Type:                body.Type,
 			Currency:            body.Currency,
 			OpeningBalanceMinor: body.OpeningBalanceMinor,
+			CreditLimitMinor:    body.CreditLimitMinor,
 		})
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
@@ -294,19 +296,38 @@ func registerAccountRoutes(mux *http.ServeMux, svc *accounts.Service) {
 	mux.HandleFunc("PATCH /api/v1/accounts/{id}", func(w http.ResponseWriter, r *http.Request) {
 		ws := workspaceID(r)
 		var body struct {
-			Name                *string `json:"name"`
-			Archived            *bool   `json:"archived"`
-			OpeningBalanceMinor *int64  `json:"opening_balance_minor"`
+			Name                *string         `json:"name"`
+			Archived            *bool           `json:"archived"`
+			OpeningBalanceMinor *int64          `json:"opening_balance_minor"`
+			CreditLimitMinor    json.RawMessage `json:"credit_limit_minor"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid json")
 			return
 		}
-		a, err := svc.Update(r.Context(), ws, r.PathValue("id"), accounts.UpdateInput{
+		in := accounts.UpdateInput{
 			Name:                body.Name,
 			Archived:            body.Archived,
 			OpeningBalanceMinor: body.OpeningBalanceMinor,
-		})
+		}
+		if len(body.CreditLimitMinor) > 0 {
+			raw := strings.TrimSpace(string(body.CreditLimitMinor))
+			if raw == "null" {
+				in.ClearCreditLimitMinor = true
+			} else {
+				var v int64
+				if err := json.Unmarshal(body.CreditLimitMinor, &v); err != nil {
+					writeError(w, http.StatusBadRequest, "invalid credit_limit_minor")
+					return
+				}
+				if v == 0 {
+					in.ClearCreditLimitMinor = true
+				} else {
+					in.CreditLimitMinor = &v
+				}
+			}
+		}
+		a, err := svc.Update(r.Context(), ws, r.PathValue("id"), in)
 		if err != nil {
 			if err == accounts.ErrNotFound {
 				writeError(w, http.StatusNotFound, "not found")

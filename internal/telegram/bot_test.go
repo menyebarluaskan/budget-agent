@@ -211,7 +211,20 @@ func TestCreateTransactionAndFormatters(t *testing.T) {
 		t.Fatalf("create budget: %v", err)
 	}
 
-	// Verify formatAccounts reflects updated balances.
+	// Create a credit account with a limit and verify /accounts displays limit & available credit.
+	limit := int64(10000000)
+	if _, err := bot.accountsSvc.Create(ctx, accounts.CreateInput{
+		WorkspaceID:         wsID,
+		Name:                "Visa",
+		Type:                "credit",
+		Currency:            "IDR",
+		OpeningBalanceMinor: -500000,
+		CreditLimitMinor:    &limit,
+	}); err != nil {
+		t.Fatalf("create credit account: %v", err)
+	}
+
+	// Verify formatAccounts reflects updated balances and credit limit/available.
 	accOut, err := bot.formatAccounts(ctx, wsID)
 	if err != nil {
 		t.Fatalf("formatAccounts: %v", err)
@@ -221,6 +234,9 @@ func TestCreateTransactionAndFormatters(t *testing.T) {
 	}
 	if !strings.Contains(accOut, "IDR 550,000") {
 		t.Errorf("expected Savings balance IDR 550,000 in output:\n%s", accOut)
+	}
+	if !strings.Contains(accOut, "(limit IDR 10,000,000, avail IDR 9,500,000)") {
+		t.Errorf("expected credit limit and available credit in output:\n%s", accOut)
 	}
 
 	// Verify formatBudgets computes SpentInPeriod (15000 + 25000 = 40000 = 40%).

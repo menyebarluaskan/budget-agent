@@ -341,6 +341,52 @@ describe('account API', () => {
 		});
 	});
 
+	it('creates and clears credit_limit_minor on a credit account', async () => {
+		const creditFixture: Account = {
+			...accountFixture,
+			id: 'c1',
+			name: 'Visa',
+			type: 'credit',
+			opening_balance_minor: -500000,
+			credit_limit_minor: 10000000,
+			balance_minor: -500000
+		};
+		const createFetcher = vi.fn(async () => response(creditFixture, 201));
+
+		await createAccount(
+			{
+				name: 'Visa',
+				type: 'credit',
+				currency: 'IDR',
+				opening_balance_minor: -500000,
+				credit_limit_minor: 10000000
+			},
+			createFetcher
+		);
+
+		expect(createFetcher).toHaveBeenCalledWith('/api/v1/accounts', {
+			method: 'POST',
+			headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				name: 'Visa',
+				type: 'credit',
+				currency: 'IDR',
+				opening_balance_minor: -500000,
+				credit_limit_minor: 10000000
+			})
+		});
+
+		const clearFetcher = vi.fn(async () =>
+			response({ ...creditFixture, credit_limit_minor: null })
+		);
+		await updateAccount('c1', { credit_limit_minor: null }, clearFetcher);
+		expect(clearFetcher).toHaveBeenCalledWith('/api/v1/accounts/c1', {
+			method: 'PATCH',
+			headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+			body: JSON.stringify({ credit_limit_minor: null })
+		});
+	});
+
 	it('deletes an account', async () => {
 		const fetcher = vi.fn(async () => new Response(null, { status: 204 }));
 

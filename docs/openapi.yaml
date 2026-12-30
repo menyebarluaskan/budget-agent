@@ -717,6 +717,11 @@ components:
           type: string
         opening_balance_minor:
           type: integer
+        credit_limit_minor:
+          type: integer
+          nullable: true
+          minimum: 0
+          description: Optional revolving credit limit (credit accounts only).
         archived:
           type: boolean
         created_at:
@@ -745,21 +750,25 @@ components:
           pattern: "^[A-Z]{3}$"
         opening_balance_minor:
           type: integer
+        credit_limit_minor:
+          type: integer
+          nullable: true
           minimum: 0
+          description: Optional revolving credit limit (credit accounts only).
     UpdateAccountInput:
       type: object
       properties:
         name:
           type: string
-        type:
-          type: string
-          enum:
-            - wallet
-            - savings
-            - credit
-        currency:
-          type: string
-          pattern: "^[A-Z]{3}$"
+        archived:
+          type: boolean
+        opening_balance_minor:
+          type: integer
+        credit_limit_minor:
+          type: integer
+          nullable: true
+          minimum: 0
+          description: Optional revolving credit limit (credit accounts only). Set null or 0 to clear.
     Tag:
       type: object
       properties:
