@@ -27,6 +27,7 @@ import (
 	"budget-agent/internal/ocr"
 	"budget-agent/internal/tags"
 	"budget-agent/internal/transactions"
+	"budget-agent/internal/workspaces"
 )
 
 const maxReceiptBytes = 10 * 1024 * 1024
@@ -47,6 +48,7 @@ type Bot struct {
 	tagsSvc             *tags.Service
 	txSvc               *transactions.Service
 	budgetsSvc          *budgets.Service
+	workspacesSvc       *workspaces.Service
 	receiptsDir         string
 	defaultCurrency     string
 	explicitWorkspaceID string
@@ -94,6 +96,7 @@ func newBotWithDB(cfg config.Config, aiProvider ai.Provider, db *sql.DB, api *tg
 		tagsSvc:             tags.NewService(db),
 		txSvc:               transactions.NewService(db),
 		budgetsSvc:          budgets.NewService(db),
+		workspacesSvc:       workspaces.NewService(db),
 		receiptsDir:         cfg.ReceiptsDir,
 		defaultCurrency:     defaultCurrency,
 		explicitWorkspaceID: cfg.TelegramWorkspaceID,
@@ -120,7 +123,7 @@ func (b *Bot) Start(ctx context.Context) error {
 				return fmt.Errorf("updates channel closed")
 			}
 			if update.CallbackQuery != nil {
-				if update.CallbackQuery.From == nil || !b.isAllowed(update.CallbackQuery.From.ID) {
+				if update.CallbackQuery.From == nil || !b.isAuthorized(ctx, update.CallbackQuery.From.ID) {
 					if update.CallbackQuery.From != nil {
 						slog.Warn("Unauthorized Telegram callback", "user_id", update.CallbackQuery.From.ID, "username", update.CallbackQuery.From.UserName)
 					}
@@ -133,7 +136,7 @@ func (b *Bot) Start(ctx context.Context) error {
 			if update.Message == nil {
 				continue
 			}
-			if update.Message.From == nil || !b.isAllowed(update.Message.From.ID) {
+			if update.Message.From == nil || !b.isAuthorized(ctx, update.Message.From.ID) {
 				if update.Message.From != nil {
 					slog.Warn("Unauthorized Telegram user", "user_id", update.Message.From.ID, "username", update.Message.From.UserName)
 				}
@@ -150,6 +153,53 @@ func (b *Bot) isAllowed(userID int64) bool {
 		return true // No allowlist configured = allow all (dev mode)
 	}
 	return b.allowedIDs[userID]
+}
+
+func (b *Bot) isAuthorized(ctx context.Context, telegramUserID int64) bool {
+	if b.workspacesSvc != nil {
+		if _, err := b.workspacesSvc.GetTelegramLink(ctx, telegramUserID); err == nil {
+			return true
+		}
+	}
+	if b.allowedIDs[telegramUserID] {
+		return true
+	}
+	if len(b.allowedIDs) == 0 {
+		if b.workspacesSvc != nil {
+			if has, err := b.workspacesSvc.HasAnyTelegramLinks(ctx); err == nil && has {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (b *Bot) resolveWorkspaceForUser(ctx context.Context, telegramUserID int64) (string, string, error) {
+	if b.workspacesSvc != nil && telegramUserID != 0 {
+		link, err := b.workspacesSvc.GetTelegramLink(ctx, telegramUserID)
+		if err == nil {
+			if link.ActiveWorkspaceID != "" {
+				if ok, merr := b.workspacesSvc.HasMembership(ctx, link.UserID, link.ActiveWorkspaceID); merr == nil && ok {
+					return link.ActiveWorkspaceID, link.ActiveWorkspaceName, nil
+				}
+			}
+			if len(link.Workspaces) > 0 {
+				first := link.Workspaces[0]
+				_ = b.workspacesSvc.SetTelegramActiveWorkspace(ctx, telegramUserID, first.ID)
+				return first.ID, first.Name, nil
+			}
+		}
+	}
+	wsID, err := b.resolveWorkspaceID(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	name := ""
+	if b.workspacesSvc != nil {
+		name, _ = b.workspacesSvc.WorkspaceName(ctx, wsID)
+	}
+	return wsID, name, nil
 }
 
 func (b *Bot) resolveWorkspaceID(ctx context.Context) (string, error) {
@@ -255,7 +305,7 @@ func (b *Bot) handleCommand(ctx context.Context, msg *tgbotapi.Message, text str
 		}
 		b.parseManualAndConfirm(ctx, msg, args)
 	case "/accounts":
-		wsID, err := b.resolveWorkspaceID(ctx)
+		wsID, _, err := b.resolveWorkspaceForUser(ctx, msg.From.ID)
 		if err != nil {
 			b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to resolve workspace: %v", err))
 			return
@@ -267,7 +317,7 @@ func (b *Bot) handleCommand(ctx context.Context, msg *tgbotapi.Message, text str
 		}
 		b.sendMarkdown(msg.Chat.ID, out)
 	case "/budgets":
-		wsID, err := b.resolveWorkspaceID(ctx)
+		wsID, _, err := b.resolveWorkspaceForUser(ctx, msg.From.ID)
 		if err != nil {
 			b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to resolve workspace: %v", err))
 			return
@@ -279,7 +329,7 @@ func (b *Bot) handleCommand(ctx context.Context, msg *tgbotapi.Message, text str
 		}
 		b.sendMarkdown(msg.Chat.ID, out)
 	case "/recent":
-		wsID, err := b.resolveWorkspaceID(ctx)
+		wsID, _, err := b.resolveWorkspaceForUser(ctx, msg.From.ID)
 		if err != nil {
 			b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to resolve workspace: %v", err))
 			return
@@ -290,11 +340,76 @@ func (b *Bot) handleCommand(ctx context.Context, msg *tgbotapi.Message, text str
 			return
 		}
 		b.sendMarkdown(msg.Chat.ID, out)
+	case "/workspace", "/ws":
+		b.handleWorkspaceCommand(ctx, msg, args)
 	case "/ai":
 		b.handleAIReceiptCommand(ctx, msg, args)
 	default:
 		b.sendMessage(msg.Chat.ID, "Unknown command. Use /help for available commands.")
 	}
+}
+
+func (b *Bot) handleWorkspaceCommand(ctx context.Context, msg *tgbotapi.Message, args string) {
+	target := strings.TrimSpace(args)
+	if target == "" {
+		out, err := b.formatWorkspacesForUser(ctx, msg.From.ID)
+		if err != nil {
+			b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to list workspaces: %v", err))
+			return
+		}
+		b.sendMarkdown(msg.Chat.ID, out)
+		return
+	}
+	name, err := b.switchWorkspace(ctx, msg.From.ID, target)
+	if err != nil {
+		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ %v", err))
+		return
+	}
+	b.clearDraft(msg.From.ID)
+	b.sendMarkdown(msg.Chat.ID, fmt.Sprintf("✅ Switched active workspace to *%s*.", escapeMarkdown(name)))
+}
+
+func (b *Bot) formatWorkspacesForUser(ctx context.Context, telegramUserID int64) (string, error) {
+	link, err := b.workspacesSvc.GetTelegramLink(ctx, telegramUserID)
+	if err != nil {
+		_, wsName, rerr := b.resolveWorkspaceForUser(ctx, telegramUserID)
+		if rerr != nil {
+			return "", rerr
+		}
+		if wsName == "" {
+			wsName = "default"
+		}
+		return fmt.Sprintf("🗂 *Active workspace:* %s\n\nAsk an admin to link your Telegram ID (`%d`) in Settings to switch between workspaces.",
+			escapeMarkdown(wsName), telegramUserID), nil
+	}
+	if len(link.Workspaces) == 0 {
+		return "No workspaces found for your account.", nil
+	}
+	var lines []string
+	for _, w := range link.Workspaces {
+		marker := "•"
+		if w.ID == link.ActiveWorkspaceID {
+			marker = "✅"
+		}
+		lines = append(lines, fmt.Sprintf("%s %s (%s)", marker, escapeMarkdown(w.Name), escapeMarkdown(w.Role)))
+	}
+	return "🗂 *Workspaces*\n" + strings.Join(lines, "\n") + "\n\nSend `/workspace <name>` to switch.", nil
+}
+
+func (b *Bot) switchWorkspace(ctx context.Context, telegramUserID int64, targetName string) (string, error) {
+	link, err := b.workspacesSvc.GetTelegramLink(ctx, telegramUserID)
+	if err != nil {
+		return "", fmt.Errorf("your Telegram ID (%d) is not linked to a Tailscale user yet — ask an admin to map it in Settings", telegramUserID)
+	}
+	for _, w := range link.Workspaces {
+		if strings.EqualFold(w.Name, targetName) {
+			if err := b.workspacesSvc.SetTelegramActiveWorkspace(ctx, telegramUserID, w.ID); err != nil {
+				return "", err
+			}
+			return w.Name, nil
+		}
+	}
+	return "", fmt.Errorf("workspace not found: %s (send /workspace to see your workspaces)", targetName)
 }
 
 func (b *Bot) sendHelp(chatID int64) {
@@ -314,6 +429,7 @@ Just send a message or use /add:
 /accounts — List accounts with balances
 /budgets — Show active budgets
 /recent — Show the last 5 transactions
+/workspace [name] — List or switch your active workspace
 /ai <receipt\_id> — Parse an uploaded receipt with AI
 /help — Show this help
 
@@ -329,7 +445,7 @@ Send a photo of a receipt — I'll store it and run local OCR if available.
 }
 
 func (b *Bot) parseManualAndConfirm(ctx context.Context, msg *tgbotapi.Message, text string) {
-	wsID, err := b.resolveWorkspaceID(ctx)
+	wsID, wsName, err := b.resolveWorkspaceForUser(ctx, msg.From.ID)
 	if err != nil {
 		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to resolve workspace: %v", err))
 		return
@@ -358,11 +474,11 @@ func (b *Bot) parseManualAndConfirm(ctx context.Context, msg *tgbotapi.Message, 
 
 	// Determine display currency from matched or default active account.
 	displayCurrency := b.resolveCurrency(accs, draft.AccountName)
-	b.sendConfirmation(msg.Chat.ID, msg.From.ID, wsID, displayCurrency, draft)
+	b.sendConfirmation(msg.Chat.ID, msg.From.ID, wsID, wsName, displayCurrency, draft)
 }
 
 func (b *Bot) parseAndConfirmTransaction(ctx context.Context, msg *tgbotapi.Message, text string) {
-	wsID, err := b.resolveWorkspaceID(ctx)
+	wsID, wsName, err := b.resolveWorkspaceForUser(ctx, msg.From.ID)
 	if err != nil {
 		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to resolve workspace: %v", err))
 		return
@@ -404,7 +520,7 @@ func (b *Bot) parseAndConfirmTransaction(ctx context.Context, msg *tgbotapi.Mess
 	}
 
 	displayCurrency := b.resolveCurrency(accs, draft.AccountName)
-	b.sendConfirmation(msg.Chat.ID, msg.From.ID, wsID, displayCurrency, draft)
+	b.sendConfirmation(msg.Chat.ID, msg.From.ID, wsID, wsName, displayCurrency, draft)
 }
 
 func (b *Bot) resolveCurrency(accs []accounts.Account, accountName string) string {
@@ -424,7 +540,7 @@ func (b *Bot) resolveCurrency(accs []accounts.Account, accountName string) strin
 	return b.defaultCurrency
 }
 
-func (b *Bot) sendConfirmation(chatID, userID int64, wsID, currency string, draft ai.TransactionDraft) {
+func (b *Bot) sendConfirmation(chatID, userID int64, wsID, wsName, currency string, draft ai.TransactionDraft) {
 	accountName := draft.AccountName
 	if accountName == "" {
 		accountName = "(default account)"
@@ -442,6 +558,9 @@ func (b *Bot) sendConfirmation(chatID, userID int64, wsID, currency string, draf
 	fmt.Fprintf(&details, "📝 %s\n", escapeMarkdown(draft.Description))
 	if draft.Notes != "" {
 		fmt.Fprintf(&details, "🗒 %s\n", escapeMarkdown(draft.Notes))
+	}
+	if wsName != "" {
+		fmt.Fprintf(&details, "🗂 Workspace: %s\n", escapeMarkdown(wsName))
 	}
 	fmt.Fprintf(&details, "🏦 Account: %s\n", escapeMarkdown(accountName))
 	if len(draft.TagNames) > 0 {
@@ -481,7 +600,7 @@ func (b *Bot) handleAIReceiptCommand(ctx context.Context, msg *tgbotapi.Message,
 		return
 	}
 
-	wsID, err := b.resolveWorkspaceID(ctx)
+	wsID, wsName, err := b.resolveWorkspaceForUser(ctx, msg.From.ID)
 	if err != nil {
 		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to resolve workspace: %v", err))
 		return
@@ -554,7 +673,7 @@ func (b *Bot) handleAIReceiptCommand(ctx context.Context, msg *tgbotapi.Message,
 		Confidence:  1.0,
 	}
 	accs, _ := b.accountsSvc.List(ctx, wsID)
-	b.sendConfirmation(msg.Chat.ID, msg.From.ID, wsID, b.resolveCurrency(accs, ""), draft)
+	b.sendConfirmation(msg.Chat.ID, msg.From.ID, wsID, wsName, b.resolveCurrency(accs, ""), draft)
 }
 
 func (b *Bot) handlePhoto(ctx context.Context, msg *tgbotapi.Message) {
@@ -571,7 +690,7 @@ func (b *Bot) handlePhoto(ctx context.Context, msg *tgbotapi.Message) {
 		return
 	}
 
-	wsID, err := b.resolveWorkspaceID(ctx)
+	wsID, _, err := b.resolveWorkspaceForUser(ctx, msg.From.ID)
 	if err != nil {
 		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to resolve workspace: %v", err))
 		return
@@ -610,7 +729,7 @@ func (b *Bot) handleDocument(ctx context.Context, msg *tgbotapi.Message) {
 		mime = doc.MimeType
 	}
 
-	wsID, err := b.resolveWorkspaceID(ctx)
+	wsID, _, err := b.resolveWorkspaceForUser(ctx, msg.From.ID)
 	if err != nil {
 		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to resolve workspace: %v", err))
 		return

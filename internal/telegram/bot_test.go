@@ -257,3 +257,65 @@ func TestCreateTransactionAndFormatters(t *testing.T) {
 		t.Errorf("unexpected recent output:\n%s", recentOut)
 	}
 }
+
+func TestTelegramLinksAndWorkspaceSwitching(t *testing.T) {
+	ctx := context.Background()
+	bot := openTestBot(t, config.Config{DefaultCurrency: "IDR"})
+
+	uid, personalWS, err := accounts.EnsurePersonalWorkspaceUser(ctx, bot.db, "owner@example.com")
+	if err != nil {
+		t.Fatalf("ensure user: %v", err)
+	}
+	household, err := bot.workspacesSvc.CreateWorkspace(ctx, uid, "Household")
+	if err != nil {
+		t.Fatalf("create household: %v", err)
+	}
+
+	// Before any links exist and with empty allowlist, everyone is allowed (dev fallback).
+	if !bot.isAuthorized(ctx, 5555) {
+		t.Fatal("expected unlinked user allowed in open dev mode")
+	}
+
+	// Link Telegram ID 7777 to owner@example.com.
+	if _, err := bot.workspacesSvc.UpsertTelegramLink(ctx, 7777, uid, personalWS, "Owner"); err != nil {
+		t.Fatalf("upsert link: %v", err)
+	}
+
+	// Once DB links exist, linked ID is authorized and unlinked ID is denied.
+	if !bot.isAuthorized(ctx, 7777) {
+		t.Fatal("expected linked user 7777 authorized")
+	}
+	if bot.isAuthorized(ctx, 5555) {
+		t.Fatal("expected unlinked user 5555 denied once links exist")
+	}
+
+	// Initial workspace resolves to Personal.
+	wsID, wsName, err := bot.resolveWorkspaceForUser(ctx, 7777)
+	if err != nil || wsID != personalWS || wsName != "Personal" {
+		t.Fatalf("initial resolve = (%q, %q, %v), want (%q, Personal, nil)", wsID, wsName, err, personalWS)
+	}
+
+	// Switch workspace by case-insensitive name.
+	switched, err := bot.switchWorkspace(ctx, 7777, "household")
+	if err != nil || switched != "Household" {
+		t.Fatalf("switchWorkspace = (%q, %v), want (Household, nil)", switched, err)
+	}
+	wsID, wsName, err = bot.resolveWorkspaceForUser(ctx, 7777)
+	if err != nil || wsID != household.ID || wsName != "Household" {
+		t.Fatalf("after switch resolve = (%q, %q, %v), want (%q, Household, nil)", wsID, wsName, err, household.ID)
+	}
+
+	// Reject switching to unknown workspace.
+	if _, err := bot.switchWorkspace(ctx, 7777, "DoesNotExist"); err == nil {
+		t.Fatal("expected error switching to unknown workspace")
+	}
+
+	// List output marks Household as active.
+	out, err := bot.formatWorkspacesForUser(ctx, 7777)
+	if err != nil {
+		t.Fatalf("formatWorkspacesForUser: %v", err)
+	}
+	if !strings.Contains(out, "✅ Household") || !strings.Contains(out, "Personal") {
+		t.Fatalf("unexpected workspace list output:\n%s", out)
+	}
+}

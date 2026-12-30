@@ -73,6 +73,7 @@ func AuthMiddleware(db *sql.DB, next http.Handler, authMode string, tokenPepper 
 			}
 			r = r.WithContext(context.WithValue(r.Context(), "user_id", "default"))
 			r = r.WithContext(context.WithValue(r.Context(), "workspace_id", ws))
+			r = r.WithContext(context.WithValue(r.Context(), "tailscale_login", "dev"))
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -145,6 +146,7 @@ func AuthMiddleware(db *sql.DB, next http.Handler, authMode string, tokenPepper 
 		}
 		r = r.WithContext(context.WithValue(r.Context(), "user_id", userID))
 		r = r.WithContext(context.WithValue(r.Context(), "workspace_id", ws))
+		r = r.WithContext(context.WithValue(r.Context(), "tailscale_login", login))
 		next.ServeHTTP(w, r)
 	})
 }
@@ -188,15 +190,16 @@ func rateLimitMiddleware(next http.Handler, tokens *rateLimitTracker) http.Handl
 }
 
 type Options struct {
-	Logger          *slog.Logger
-	Ready           func(context.Context) error
-	DB              *sql.DB
-	AuthMode        string
-	TokenPepper     string
-	DefaultCurrency string
-	ReceiptsDir     string
-	AIEnabled       bool
-	AIProvider      any
+	Logger               *slog.Logger
+	Ready                func(context.Context) error
+	DB                   *sql.DB
+	AuthMode             string
+	TokenPepper          string
+	DefaultCurrency      string
+	ReceiptsDir          string
+	AIEnabled            bool
+	AIProvider           any
+	AdminTailscaleLogins []string
 }
 
 type statusResponse struct {
@@ -231,6 +234,8 @@ func New(opts Options) http.Handler {
 		registerAccountRoutes(mux, asvc)
 		wsvc := workspaces.NewService(opts.DB)
 		registerWorkspaceRoutes(mux, wsvc)
+		registerAdminRoutes(mux, wsvc, opts)
+		registerMeRoute(mux, opts)
 		registerTokenRoutes(mux, tokens.NewService(opts.DB, opts.TokenPepper), opts.DB)
 		tsvc := tags.NewService(opts.DB)
 		registerTagRoutes(mux, tsvc)
@@ -257,6 +262,220 @@ func New(opts Options) http.Handler {
 		authed.ServeHTTP(w, r)
 	})
 	return withMiddleware(logger, wrapped)
+}
+
+func tailscaleLogin(r *http.Request) string {
+	if v := r.Context().Value("tailscale_login"); v != nil {
+		if s, ok := v.(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
+func isAdmin(r *http.Request, opts Options) bool {
+	if strings.HasPrefix(userID(r), "token:") {
+		return false
+	}
+	if opts.AuthMode == "dev" || opts.AuthMode == "" {
+		return true
+	}
+	login := strings.TrimSpace(tailscaleLogin(r))
+	if login == "" {
+		return false
+	}
+	for _, allowed := range opts.AdminTailscaleLogins {
+		if strings.EqualFold(strings.TrimSpace(allowed), login) {
+			return true
+		}
+	}
+	return false
+}
+
+func registerMeRoute(mux *http.ServeMux, opts Options) {
+	mux.HandleFunc("GET /api/v1/me", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"user_id":      userID(r),
+			"login":        tailscaleLogin(r),
+			"workspace_id": workspaceID(r),
+			"is_admin":     isAdmin(r, opts),
+		})
+	})
+}
+
+func registerAdminRoutes(mux *http.ServeMux, svc *workspaces.Service, opts Options) {
+	requireAdmin := func(w http.ResponseWriter, r *http.Request) bool {
+		if !isAdmin(r, opts) {
+			writeError(w, http.StatusForbidden, "admin access required")
+			return false
+		}
+		return true
+	}
+
+	mux.HandleFunc("GET /api/v1/admin/workspaces", func(w http.ResponseWriter, r *http.Request) {
+		if !requireAdmin(w, r) {
+			return
+		}
+		wsList, err := svc.ListAllWorkspaces(r.Context())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		users, err := svc.ListAllUsers(r.Context())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"workspaces": wsList, "users": users})
+	})
+
+	mux.HandleFunc("POST /api/v1/admin/workspaces/{id}/members", func(w http.ResponseWriter, r *http.Request) {
+		if !requireAdmin(w, r) {
+			return
+		}
+		wsID := r.PathValue("id")
+		var body struct {
+			Login string `json:"login"`
+			Role  string `json:"role"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+		login := strings.TrimSpace(body.Login)
+		if login == "" {
+			writeError(w, http.StatusBadRequest, "login is required")
+			return
+		}
+		uid, _, err := accounts.EnsurePersonalWorkspaceUser(r.Context(), opts.DB, login)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if err := svc.AddMember(r.Context(), wsID, uid, body.Role); err != nil {
+			if errors.Is(err, workspaces.ErrNotFound) || errors.Is(err, workspaces.ErrForbidden) {
+				writeWorkspaceError(w, err)
+				return
+			}
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		_ = audit.Log(r.Context(), opts.DB, audit.Entry{
+			WorkspaceID: wsID,
+			Actor:       userID(r),
+			Action:      "admin.workspace_member_added",
+			EntityType:  "workspace_member",
+			EntityID:    uid,
+		})
+		members, err := svc.ListMembers(r.Context(), wsID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"members": members})
+	})
+
+	mux.HandleFunc("DELETE /api/v1/admin/workspaces/{id}/members/{user_id}", func(w http.ResponseWriter, r *http.Request) {
+		if !requireAdmin(w, r) {
+			return
+		}
+		wsID := r.PathValue("id")
+		target := r.PathValue("user_id")
+		if err := svc.AdminRemoveMember(r.Context(), wsID, target); err != nil {
+			writeWorkspaceError(w, err)
+			return
+		}
+		_ = audit.Log(r.Context(), opts.DB, audit.Entry{
+			WorkspaceID: wsID,
+			Actor:       userID(r),
+			Action:      "admin.workspace_member_removed",
+			EntityType:  "workspace_member",
+			EntityID:    target,
+		})
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	mux.HandleFunc("GET /api/v1/admin/telegram-links", func(w http.ResponseWriter, r *http.Request) {
+		if !requireAdmin(w, r) {
+			return
+		}
+		links, err := svc.ListTelegramLinks(r.Context())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"links": links})
+	})
+
+	mux.HandleFunc("PUT /api/v1/admin/telegram-links", func(w http.ResponseWriter, r *http.Request) {
+		if !requireAdmin(w, r) {
+			return
+		}
+		var body struct {
+			TelegramUserID    int64  `json:"telegram_user_id"`
+			TailscaleLogin    string `json:"tailscale_login"`
+			ActiveWorkspaceID string `json:"active_workspace_id"`
+			Label             string `json:"label"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+		login := strings.TrimSpace(body.TailscaleLogin)
+		if body.TelegramUserID == 0 || login == "" {
+			writeError(w, http.StatusBadRequest, "telegram_user_id and tailscale_login are required")
+			return
+		}
+		uid, _, err := accounts.EnsurePersonalWorkspaceUser(r.Context(), opts.DB, login)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		link, err := svc.UpsertTelegramLink(r.Context(), body.TelegramUserID, uid, body.ActiveWorkspaceID, body.Label)
+		if err != nil {
+			if errors.Is(err, workspaces.ErrForbidden) {
+				writeError(w, http.StatusForbidden, "user is not a member of the requested workspace")
+				return
+			}
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		_ = audit.Log(r.Context(), opts.DB, audit.Entry{
+			WorkspaceID: link.ActiveWorkspaceID,
+			Actor:       userID(r),
+			Action:      "admin.telegram_link_upserted",
+			EntityType:  "telegram_link",
+			EntityID:    strconv.FormatInt(link.TelegramUserID, 10),
+		})
+		writeJSON(w, http.StatusOK, link)
+	})
+
+	mux.HandleFunc("DELETE /api/v1/admin/telegram-links/{telegram_user_id}", func(w http.ResponseWriter, r *http.Request) {
+		if !requireAdmin(w, r) {
+			return
+		}
+		tgID, err := strconv.ParseInt(r.PathValue("telegram_user_id"), 10, 64)
+		if err != nil || tgID == 0 {
+			writeError(w, http.StatusBadRequest, "invalid telegram_user_id")
+			return
+		}
+		if err := svc.DeleteTelegramLink(r.Context(), tgID); err != nil {
+			if errors.Is(err, workspaces.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		_ = audit.Log(r.Context(), opts.DB, audit.Entry{
+			WorkspaceID: workspaceID(r),
+			Actor:       userID(r),
+			Action:      "admin.telegram_link_deleted",
+			EntityType:  "telegram_link",
+			EntityID:    strconv.FormatInt(tgID, 10),
+		})
+		w.WriteHeader(http.StatusNoContent)
+	})
 }
 
 func registerTokenRoutes(mux *http.ServeMux, svc *tokens.Service, db *sql.DB) {
@@ -448,15 +667,54 @@ func registerWorkspaceRoutes(mux *http.ServeMux, svc *workspaces.Service) {
 		writeJSON(w, http.StatusOK, map[string]any{"workspaces": list})
 	})
 
+	mux.HandleFunc("POST /api/v1/workspaces", func(w http.ResponseWriter, r *http.Request) {
+		uid := userID(r)
+		if uid == "" || strings.HasPrefix(uid, "token:") {
+			writeError(w, http.StatusForbidden, "bearer tokens cannot create workspaces")
+			return
+		}
+		var body struct {
+			Name string `json:"name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+		ws, err := svc.CreateWorkspace(r.Context(), uid, body.Name)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, ws)
+	})
+
+	mux.HandleFunc("DELETE /api/v1/workspaces/{id}", func(w http.ResponseWriter, r *http.Request) {
+		uid := userID(r)
+		if uid == "" || strings.HasPrefix(uid, "token:") {
+			writeError(w, http.StatusForbidden, "bearer tokens cannot delete workspaces")
+			return
+		}
+		wsID := r.PathValue("id")
+		if err := svc.DeleteWorkspace(r.Context(), wsID, uid); err != nil {
+			if errors.Is(err, workspaces.ErrForbidden) || errors.Is(err, workspaces.ErrNotFound) {
+				writeWorkspaceError(w, err)
+				return
+			}
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
 	mux.HandleFunc("GET /api/v1/workspaces/{id}/members", func(w http.ResponseWriter, r *http.Request) {
 		ws := r.PathValue("id")
 		uid := userID(r)
-		owner, err := svc.IsOwner(r.Context(), uid, ws)
+		ok, err := svc.HasMembership(r.Context(), uid, ws)
 		if err != nil {
 			writeWorkspaceError(w, err)
 			return
 		}
-		if !owner {
+		if !ok {
 			writeError(w, http.StatusForbidden, "forbidden")
 			return
 		}

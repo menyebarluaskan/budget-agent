@@ -8,6 +8,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -277,4 +279,146 @@ func (s *Service) WorkspaceName(ctx context.Context, workspaceID string) (string
 		return "", err
 	}
 	return name, nil
+}
+
+// CreateWorkspace creates a new workspace owned by ownerUserID.
+func (s *Service) CreateWorkspace(ctx context.Context, ownerUserID, name string) (Workspace, error) {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return Workspace{}, fmt.Errorf("name required")
+	}
+	if strings.TrimSpace(ownerUserID) == "" {
+		return Workspace{}, fmt.Errorf("owner_user_id required")
+	}
+	id := uuid.NewString()
+	now := time.Now().UTC().Format(time.RFC3339)
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO workspaces (id, name, owner_user_id, created_at, updated_at)
+		VALUES (?,?,?,?,?)`, id, trimmed, ownerUserID, now, now); err != nil {
+		return Workspace{}, err
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO workspace_members (workspace_id, user_id, role, created_at)
+		VALUES (?,?,?,?)`, id, ownerUserID, "owner", now); err != nil {
+		return Workspace{}, err
+	}
+	return Workspace{ID: id, Name: trimmed, Role: "owner", CreatedAt: now}, nil
+}
+
+// DeleteWorkspace deletes a workspace (owner only; user must keep at least one workspace).
+func (s *Service) DeleteWorkspace(ctx context.Context, workspaceID, actorID string) error {
+	owner, err := s.IsOwner(ctx, actorID, workspaceID)
+	if err != nil {
+		return err
+	}
+	if !owner {
+		return ErrForbidden
+	}
+	list, err := s.ListByUser(ctx, actorID)
+	if err != nil {
+		return err
+	}
+	if len(list) < 2 {
+		return fmt.Errorf("cannot delete your only workspace")
+	}
+	_, err = s.db.ExecContext(ctx, `DELETE FROM workspaces WHERE id = ?`, workspaceID)
+	return err
+}
+
+// AdminWorkspace is a summary of any workspace in the system for admin views.
+type AdminWorkspace struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	OwnerUserID string `json:"owner_user_id"`
+	OwnerLogin  string `json:"owner_login"`
+	MemberCount int    `json:"member_count"`
+	CreatedAt   string `json:"created_at"`
+}
+
+// AdminUser is a summary of a user in the system for admin views.
+type AdminUser struct {
+	ID          string `json:"id"`
+	Login       string `json:"login"`
+	DisplayName string `json:"display_name"`
+	CreatedAt   string `json:"created_at"`
+}
+
+// ListAllWorkspaces returns all workspaces with owner login and member count.
+func (s *Service) ListAllWorkspaces(ctx context.Context) ([]AdminWorkspace, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT w.id, w.name, COALESCE(w.owner_user_id, ''),
+		       COALESCE(u.tailscale_login, u.display_name, ''),
+		       COUNT(wm.user_id), w.created_at
+		FROM workspaces w
+		LEFT JOIN users u ON u.id = w.owner_user_id
+		LEFT JOIN workspace_members wm ON wm.workspace_id = w.id
+		GROUP BY w.id, w.name, w.owner_user_id, u.tailscale_login, u.display_name, w.created_at
+		ORDER BY w.created_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []AdminWorkspace{}
+	for rows.Next() {
+		var w AdminWorkspace
+		if err := rows.Scan(&w.ID, &w.Name, &w.OwnerUserID, &w.OwnerLogin, &w.MemberCount, &w.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+// ListAllUsers returns all users ordered by creation.
+func (s *Service) ListAllUsers(ctx context.Context) ([]AdminUser, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, COALESCE(tailscale_login, ''), display_name, created_at
+		FROM users
+		ORDER BY created_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []AdminUser{}
+	for rows.Next() {
+		var u AdminUser
+		if err := rows.Scan(&u.ID, &u.Login, &u.DisplayName, &u.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+// AddMember adds a user to a workspace with the given role (owner or member).
+func (s *Service) AddMember(ctx context.Context, workspaceID, userID, role string) error {
+	if role == "" {
+		role = "member"
+	}
+	if role != "owner" && role != "member" {
+		return fmt.Errorf("role must be owner or member")
+	}
+	if _, err := s.WorkspaceName(ctx, workspaceID); err != nil {
+		return err
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT OR IGNORE INTO workspace_members (workspace_id, user_id, role, created_at)
+		VALUES (?,?,?,?)`, workspaceID, userID, role, now)
+	return err
+}
+
+// AdminRemoveMember removes a non-owner member from a workspace.
+func (s *Service) AdminRemoveMember(ctx context.Context, workspaceID, targetUserID string) error {
+	role, err := s.Role(ctx, targetUserID, workspaceID)
+	if err != nil {
+		return err
+	}
+	if role == "owner" {
+		return ErrForbidden
+	}
+	_, err = s.db.ExecContext(ctx, `
+		DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?`,
+		workspaceID, targetUserID)
+	return err
 }
