@@ -5,10 +5,10 @@ containerized service with its own pod and a Tailscale sidecar, exposes an HTTP
 API, and ships a mobile-friendly web UI. AI agents and a WhatsApp bot use the
 same API through MCP.
 
-> **Status: implementation phase.** The backend core, the budgeting dashboard,
-> and the transaction flow are complete. Budget and account management screens
-> plus the AI/MCP milestones are next. See [`docs/TECH_SPEC.md`](docs/TECH_SPEC.md)
-> and [`TASKS.md`](TASKS.md).
+> **Status: v1 deployed (M0–M4 complete), M5 hardening in progress.** The app
+> runs on rootless Podman Quadlet with a Tailscale sidecar, Telegram bot (manual
+> + optional AI parsing), credit limits, nightly SQLite backups, and hashed API
+> tokens. See [`docs/TECH_SPEC.md`](docs/TECH_SPEC.md) and [`TASKS.md`](TASKS.md).
 
 ## Goals
 
@@ -92,9 +92,10 @@ The full rationale, data model, API surface, security rules, and decisions are i
 | --- | --- |
 | M0 — Specification and foundations | Complete: spec approved, scaffolded, CI green, MIT licensed |
 | M1 — Backend core | Complete: workspace schema, accounts, tags, transactions, budgets, summaries, auth, OpenAPI |
-| M2 — Web frontend | In progress: app shell, dashboard with charts, transaction flow, budget/account screens, what-if simulation |
-| M3 — AI, MCP, WhatsApp | Not started |
-| M4 — Deployment and operations | Not started |
+| M2 — Web frontend | Complete: app shell, dashboard with charts, transaction flow, budget/account screens, credit limits, workspaces, PWA |
+| M3 — AI, MCP, WhatsApp | Complete (WhatsApp deferred by D5): MCP server, AI adapter, receipt OCR with explicit AI consent, audit log, Telegram bot |
+| M4 — Deployment and operations | Complete: multi-stage Containerfile, Quadlet pod, Tailscale sidecar, backup command, runbook — live |
+| M5 — Hardening and v1.1 | In progress: nightly backup timer, hashed Bearer API tokens & Settings UI; AI provider setup, export/import, recurring tx next |
 
 ## Testing
 

@@ -23,10 +23,10 @@ Live progress tracker for **Integrated Personal Budget**.
 
 ## Current phase
 
-**Phase 3 — Web frontend.** Backend core (M1) is complete. The app shell,
-dashboard with charts, transaction flow, and budget/account screens are in
-place. T-207 (workspace resolution, invite-token sharing, and switcher UI) is
-complete.
+**Phase 5 — Hardening and v1.1.** All v1 milestones (M0–M4) are complete and
+deployed on `https://budgetan.javanese-diphda.ts.net` (rootless Podman Quadlet
++ Tailscale sidecar). Nightly SQLite backups (`T-501`) and hashed Bearer API
+tokens (`T-502`) are complete.
 
 ## Milestone 0 — Project foundations
 
@@ -102,6 +102,22 @@ complete.
 | T-405 | Operational runbook, health checks, journald logging, and upgrade/rollback steps | `[x]` | `docs(deploy): add Quadlet install and operations runbook` |
 | T-406 | Install docs for symlinking units into `~/.config/containers/systemd`, lingering, start, and uninstall | `[x]` | `docs(deploy): add Quadlet install and operations runbook` |
 
+## Milestone 5 — Hardening and v1.1
+
+| ID | Task | Status | Commit |
+| --- | --- | --- | --- |
+| T-500a | Fix Containerfile web embed, `.containerignore`, and Quadlet pod config for rootless Podman | `[x]` | `build(deploy): fix container web embed and Quadlet pod config` |
+| T-500b | Fix Telegram bot direct service calls, callback handling, and add non-AI manual parser | `[x]` | `fix(telegram): use direct services, wire callbacks, and add manual parser` |
+| T-500c | Add optional credit limit tracking and utilization bar for credit accounts | `[x]` | `feat(accounts): add optional credit limit for credit accounts` |
+| T-500d | Collapse transaction search and filters into a toggle menu | `[x]` | `feat(web): collapse transaction search and filters into toggle menu` |
+| T-501 | Nightly systemd backup timer, parameterized `VACUUM INTO`, and `--keep` retention pruning | `[x]` | `feat(ops): add nightly systemd backup timer and retention pruning` |
+| T-502 | Replace placeholder Bearer auth with HMAC-SHA256 hashed API tokens, scopes, and Settings UI | `[x]` | `feat(auth): add hashed bearer API tokens and Settings UI` |
+| T-503 | Update `TASKS.md` and `README.md` for M4 completion and M5 progress | `[x]` | `docs: update TASKS and README for M4 completion and M5 progress` |
+| T-504 | Configure OpenAI-compatible AI provider (`AI_ENABLED=true`) for NL parsing and vision OCR | `[ ]` | |
+| T-505 | CSV/JSON export and import | `[ ]` | |
+| T-506 | Recurring transactions (bills, salary, subscriptions) | `[ ]` | |
+| T-507 | Playwright E2E smoke tests and container build gate in CI | `[ ]` | |
+
 ## Decisions (D1–D13)
 
 These are recorded as D1–D13 in `docs/TECH_SPEC.md` §16.
@@ -139,3 +155,4 @@ These are recorded as D1–D13 in `docs/TECH_SPEC.md` §16.
 | 2026-11-03 | T-202 dashboard and aggregate API completed. |
 | 2026-11-04 | T-208 added inline tag creation, rename, and color editing to the transaction form. |
 | 2026-11-04 | T-205 added tag spending and monthly trend charts, budget burn-down, and a local what-if simulator. |
+| 2026-12-30 | Deployed v1 (M0–M4) on Tailscale Quadlet; completed Telegram manual parser, credit limits, collapsible filters, nightly backup timer (`T-501`), and hashed API tokens + Settings UI (`T-502`). |
