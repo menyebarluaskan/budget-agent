@@ -12,8 +12,10 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-# populate embedded static dir from the web build
-RUN rm -rf internal/web/static && mkdir -p internal/web/static && cp -r web/build/. internal/web/static/ && touch internal/web/static/.gitkeep
+# populate embedded static dir from the Stage 1 web build
+RUN rm -rf internal/web/static && mkdir -p internal/web/static
+COPY --from=web /src/web/build/. internal/web/static/
+RUN touch internal/web/static/.gitkeep
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/budget-agent ./cmd/budget-agent
 
 # Stage 3: minimal runtime image

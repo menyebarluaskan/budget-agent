@@ -6,12 +6,11 @@ After=budget-agent-pod.service
 Image=localhost/budget-agent:latest
 Pod=budget-agent.pod
 User=65532
-UserNS=keep-id:uid=65532,gid=65532
+Group=65532
 ReadOnly=true
 Tmpfs=/tmp
 NoNewPrivileges=true
-DropCapability=ALL
-Volume=%h/.local/share/budget-agent/data:/data:Z
+Volume=%h/.local/share/budget-agent/data:/data:Z,U
 EnvironmentFile=%h/.config/budget-agent/budget-agent.env
 HealthCmd=/budget-agent healthcheck
 HealthInterval=30s
