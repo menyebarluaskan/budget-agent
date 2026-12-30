@@ -115,7 +115,7 @@ tokens (`T-502`) are complete.
 | T-503 | Update `TASKS.md` and `README.md` for M4 completion and M5 progress | `[x]` | `docs: update TASKS and README for M4 completion and M5 progress` |
 | T-508a | Multi-workspace create/delete, `ADMIN_TAILSCALE_LOGINS` admin APIs, `telegram_links` table, and Telegram `/workspace` switching | `[x]` | `feat(workspaces): add workspace creation, admin APIs, and Telegram user mapping` |
 | T-508b | Settings UI for Workspaces & Sharing and Admin Telegram user mapping panel | `[x]` | `feat(web): add workspace management and admin Telegram mapping UI` |
-| T-504 | Configure OpenAI-compatible AI provider (`AI_ENABLED=true`) for NL parsing and vision OCR | `[ ]` | |
+| T-504 | Per-workspace OpenAI-compatible AI configuration (AES-256-GCM encrypted API key at rest, cloud or local Ollama/LM Studio, server-env fallback, Settings UI + test connection) | `[ ]` | |
 | T-505 | CSV/JSON export and import | `[ ]` | |
 | T-506 | Recurring transactions (bills, salary, subscriptions) | `[ ]` | |
 | T-507 | Playwright E2E smoke tests and container build gate in CI | `[ ]` | |
