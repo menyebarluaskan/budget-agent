@@ -700,6 +700,56 @@ paths:
       responses:
         "200":
           description: Recommendations for budget management
+  /api/v1/tokens:
+    get:
+      summary: List API tokens for the active workspace
+      responses:
+        "200":
+          description: List of API tokens (hashes are never returned)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tokens:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ApiToken"
+    post:
+      summary: Create a hashed API token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTokenInput"
+      responses:
+        "201":
+          description: Token created (plaintext returned once)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateTokenResponse"
+        "400":
+          description: Invalid name or scope
+        "403":
+          description: Bearer tokens cannot manage API tokens
+  /api/v1/tokens/{id}:
+    delete:
+      summary: Revoke an API token
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Token revoked
+        "403":
+          description: Bearer tokens cannot manage API tokens
+        "404":
+          description: Token not found
 components:
   schemas:
     Account:
@@ -1190,3 +1240,53 @@ components:
         remaining_minor:
           type: integer
           format: int64
+    ApiToken:
+      type: object
+      properties:
+        id:
+          type: string
+        workspace_id:
+          type: string
+        name:
+          type: string
+        scopes:
+          type: array
+          items:
+            type: string
+            enum:
+              - read
+              - write
+              - mcp
+        last_used_at:
+          type: string
+          format: date-time
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        revoked_at:
+          type: string
+          format: date-time
+          nullable: true
+    CreateTokenInput:
+      type: object
+      required:
+        - name
+      properties:
+        name:
+          type: string
+        scopes:
+          type: array
+          items:
+            type: string
+            enum:
+              - read
+              - write
+              - mcp
+    CreateTokenResponse:
+      type: object
+      properties:
+        token:
+          $ref: "#/components/schemas/ApiToken"
+        plaintext:
+          type: string

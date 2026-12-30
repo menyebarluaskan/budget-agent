@@ -29,6 +29,7 @@ import (
 	"budget-agent/internal/mcp"
 	"budget-agent/internal/ocr"
 	"budget-agent/internal/tags"
+	"budget-agent/internal/tokens"
 	"budget-agent/internal/transactions"
 	"budget-agent/internal/web"
 	"budget-agent/internal/workspaces"
@@ -76,18 +77,41 @@ func AuthMiddleware(db *sql.DB, next http.Handler, authMode string, tokenPepper 
 			return
 		}
 
-		// Bearer token: resolve the token's bound workspace (token service lands later).
+		// Bearer token: validate HMAC-SHA256 hash against api_tokens.
 		authHeader := r.Header.Get("Authorization")
 		if strings.HasPrefix(authHeader, "Bearer ") {
-			tokenString := strings.TrimPrefix(authHeader, "Bearer ")
-			if tokenString != "" && db != nil {
-				// Token hashing/lookup is not implemented yet; keep the existing
-				// placeholder behavior so API/MCP clients are not blocked.
-				r = r.WithContext(context.WithValue(r.Context(), "user_id", "authenticated"))
-				r = r.WithContext(context.WithValue(r.Context(), "workspace_id", "authenticated"))
-				next.ServeHTTP(w, r)
+			tokenString := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
+			if db == nil || tokenString == "" {
+				if db != nil {
+					_ = audit.Log(r.Context(), db, audit.Entry{WorkspaceID: "unknown", Actor: "bearer", Action: "auth.failed", EntityType: "auth", EntityID: r.URL.Path})
+				}
+				writeError(w, http.StatusUnauthorized, "invalid or revoked bearer token")
 				return
 			}
+			tok, err := tokens.NewService(db, tokenPepper).Authenticate(r.Context(), tokenString)
+			if err != nil {
+				_ = audit.Log(r.Context(), db, audit.Entry{WorkspaceID: "unknown", Actor: "bearer", Action: "auth.failed", EntityType: "auth", EntityID: r.URL.Path})
+				writeError(w, http.StatusUnauthorized, "invalid or revoked bearer token")
+				return
+			}
+			if hid := r.Header.Get("X-Workspace-Id"); hid != "" && hid != tok.WorkspaceID {
+				writeError(w, http.StatusForbidden, "token is not valid for the requested workspace")
+				return
+			}
+			requiredScope := "write"
+			if r.URL.Path == "/mcp" || strings.HasPrefix(r.URL.Path, "/mcp/") {
+				requiredScope = "mcp"
+			} else if r.Method == http.MethodGet || r.Method == http.MethodHead {
+				requiredScope = "read"
+			}
+			if !tok.HasScope(requiredScope) {
+				writeError(w, http.StatusForbidden, "insufficient token scope")
+				return
+			}
+			r = r.WithContext(context.WithValue(r.Context(), "user_id", "token:"+tok.ID))
+			r = r.WithContext(context.WithValue(r.Context(), "workspace_id", tok.WorkspaceID))
+			next.ServeHTTP(w, r)
+			return
 		}
 
 		// Tailnet identity: trust the header only because we bind to loopback.
@@ -123,12 +147,6 @@ func AuthMiddleware(db *sql.DB, next http.Handler, authMode string, tokenPepper 
 		r = r.WithContext(context.WithValue(r.Context(), "workspace_id", ws))
 		next.ServeHTTP(w, r)
 	})
-}
-
-// hashToken computes a hash of a token for comparison.
-func hashToken(token string, pepper string) []byte {
-	h := fmt.Sprintf("%s:%s", token, pepper)
-	return []byte(h)
 }
 
 // rateLimitTracker tracks request timestamps per workspace for rate limiting.
@@ -213,6 +231,7 @@ func New(opts Options) http.Handler {
 		registerAccountRoutes(mux, asvc)
 		wsvc := workspaces.NewService(opts.DB)
 		registerWorkspaceRoutes(mux, wsvc)
+		registerTokenRoutes(mux, tokens.NewService(opts.DB, opts.TokenPepper), opts.DB)
 		tsvc := tags.NewService(opts.DB)
 		registerTagRoutes(mux, tsvc)
 		txsvc := transactions.NewService(opts.DB)
@@ -238,6 +257,72 @@ func New(opts Options) http.Handler {
 		authed.ServeHTTP(w, r)
 	})
 	return withMiddleware(logger, wrapped)
+}
+
+func registerTokenRoutes(mux *http.ServeMux, svc *tokens.Service, db *sql.DB) {
+	mux.HandleFunc("GET /api/v1/tokens", func(w http.ResponseWriter, r *http.Request) {
+		ws := workspaceID(r)
+		list, err := svc.List(r.Context(), ws)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"tokens": list})
+	})
+	mux.HandleFunc("POST /api/v1/tokens", func(w http.ResponseWriter, r *http.Request) {
+		uid := userID(r)
+		if strings.HasPrefix(uid, "token:") {
+			writeError(w, http.StatusForbidden, "bearer tokens cannot manage API tokens")
+			return
+		}
+		var body struct {
+			Name   string   `json:"name"`
+			Scopes []string `json:"scopes"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+		ws := workspaceID(r)
+		res, err := svc.Create(r.Context(), ws, body.Name, body.Scopes)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		_ = audit.Log(r.Context(), db, audit.Entry{
+			WorkspaceID: ws,
+			Actor:       uid,
+			Action:      "token.created",
+			EntityType:  "api_token",
+			EntityID:    res.Token.ID,
+		})
+		writeJSON(w, http.StatusCreated, res)
+	})
+	mux.HandleFunc("DELETE /api/v1/tokens/{id}", func(w http.ResponseWriter, r *http.Request) {
+		uid := userID(r)
+		if strings.HasPrefix(uid, "token:") {
+			writeError(w, http.StatusForbidden, "bearer tokens cannot manage API tokens")
+			return
+		}
+		ws := workspaceID(r)
+		id := r.PathValue("id")
+		if err := svc.Revoke(r.Context(), ws, id); err != nil {
+			if errors.Is(err, tokens.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		_ = audit.Log(r.Context(), db, audit.Entry{
+			WorkspaceID: ws,
+			Actor:       uid,
+			Action:      "token.revoked",
+			EntityType:  "api_token",
+			EntityID:    id,
+		})
+		w.WriteHeader(http.StatusNoContent)
+	})
 }
 
 func registerAccountRoutes(mux *http.ServeMux, svc *accounts.Service) {

@@ -3,6 +3,9 @@ import type {
 	Account,
 	AccountInput,
 	AccountUpdate,
+	ApiToken,
+	ApiTokenCreated,
+	ApiTokenInput,
 	Budget,
 	BudgetInput,
 	BudgetSummary,
@@ -429,4 +432,27 @@ export function getTransactionReceipt(
 		`/api/v1/transactions/${encodeURIComponent(transactionId)}/receipt`,
 		fetcher
 	);
+}
+
+/** List API tokens for the active workspace. */
+export function listTokens(fetcher: Fetcher = fetch): Promise<ApiToken[]> {
+	return requestJSON<{ tokens?: ApiToken[] } | ApiToken[]>('/api/v1/tokens', fetcher).then((body) =>
+		unwrapList<ApiToken>(body, 'tokens')
+	);
+}
+
+/** Create a new API token (plaintext is returned once). */
+export function createToken(
+	input: ApiTokenInput,
+	fetcher: Fetcher = fetch
+): Promise<ApiTokenCreated> {
+	return requestJSON<ApiTokenCreated>('/api/v1/tokens', fetcher, {
+		method: 'POST',
+		body: JSON.stringify(input)
+	});
+}
+
+/** Revoke an API token immediately. */
+export function revokeToken(id: string, fetcher: Fetcher = fetch): Promise<void> {
+	return requestVoid(`/api/v1/tokens/${encodeURIComponent(id)}`, fetcher, { method: 'DELETE' });
 }

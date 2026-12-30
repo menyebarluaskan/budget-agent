@@ -270,3 +270,25 @@ export interface ReceiptProcessAIResponse {
 	ocr_status: 'done' | 'failed';
 	ocr_json: string;
 }
+
+export type TokenScope = 'read' | 'write' | 'mcp';
+
+export interface ApiToken {
+	id: string;
+	workspace_id: string;
+	name: string;
+	scopes: TokenScope[];
+	last_used_at?: string | null;
+	created_at: string;
+	revoked_at?: string | null;
+}
+
+export interface ApiTokenInput {
+	name: string;
+	scopes: TokenScope[];
+}
+
+export interface ApiTokenCreated {
+	token: ApiToken;
+	plaintext: string;
+}

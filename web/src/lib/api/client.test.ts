@@ -4,6 +4,7 @@ import {
 	createAccount,
 	createBudget,
 	createTag,
+	createToken,
 	createTransaction,
 	createTransfer,
 	deleteAccount,
@@ -17,7 +18,9 @@ import {
 	listAccounts,
 	listBudgets,
 	listTags,
+	listTokens,
 	listTransactions,
+	revokeToken,
 	updateAccount,
 	updateBudget,
 	updateTag,
@@ -25,6 +28,7 @@ import {
 } from './client';
 import type {
 	Account,
+	ApiToken,
 	Budget,
 	BudgetTrend,
 	Dashboard,
@@ -515,6 +519,47 @@ describe('budget API', () => {
 
 		await expect(deleteBudget('b1', fetcher)).resolves.toBeUndefined();
 		expect(fetcher).toHaveBeenCalledWith('/api/v1/budgets/b1', {
+			method: 'DELETE',
+			headers: { Accept: 'application/json' }
+		});
+	});
+});
+
+describe('token API', () => {
+	const tokenFixture: ApiToken = {
+		id: 'tok1',
+		workspace_id: 'default',
+		name: 'MCP Client',
+		scopes: ['read', 'write', 'mcp'],
+		created_at: '2026-12-30T00:00:00Z'
+	};
+
+	it('lists tokens', async () => {
+		const fetcher = vi.fn(async () => response({ tokens: [tokenFixture] }));
+		await expect(listTokens(fetcher)).resolves.toEqual([tokenFixture]);
+		expect(fetcher).toHaveBeenCalledWith('/api/v1/tokens', {
+			headers: { Accept: 'application/json' }
+		});
+	});
+
+	it('creates a token', async () => {
+		const created = { token: tokenFixture, plaintext: 'ba_secret' };
+		const fetcher = vi.fn(async () => response(created, 201));
+
+		await expect(
+			createToken({ name: 'MCP Client', scopes: ['read', 'mcp'] }, fetcher)
+		).resolves.toEqual(created);
+		expect(fetcher).toHaveBeenCalledWith('/api/v1/tokens', {
+			method: 'POST',
+			headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+			body: JSON.stringify({ name: 'MCP Client', scopes: ['read', 'mcp'] })
+		});
+	});
+
+	it('revokes a token', async () => {
+		const fetcher = vi.fn(async () => new Response(null, { status: 204 }));
+		await expect(revokeToken('tok1', fetcher)).resolves.toBeUndefined();
+		expect(fetcher).toHaveBeenCalledWith('/api/v1/tokens/tok1', {
 			method: 'DELETE',
 			headers: { Accept: 'application/json' }
 		});
