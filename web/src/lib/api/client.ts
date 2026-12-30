@@ -3,6 +3,7 @@ import type {
 	Account,
 	AccountInput,
 	AccountUpdate,
+	AdminWorkspacesResponse,
 	ApiToken,
 	ApiTokenCreated,
 	ApiTokenInput,
@@ -11,6 +12,7 @@ import type {
 	BudgetSummary,
 	BudgetTrend,
 	BudgetUpdate,
+	CurrentUser,
 	Dashboard,
 	DateRange,
 	Receipt,
@@ -20,6 +22,8 @@ import type {
 	Tag,
 	TagInput,
 	TagUpdate,
+	TelegramLink,
+	TelegramLinkInput,
 	Transaction,
 	TransactionFilters,
 	TransactionInput,
@@ -369,6 +373,92 @@ export function renameWorkspace(id: string, name: string, fetcher: Fetcher = fet
 		method: 'PATCH',
 		body: JSON.stringify({ name })
 	});
+}
+
+/** Fetch the authenticated caller's identity and admin status. */
+export function getMe(fetcher: Fetcher = fetch): Promise<CurrentUser> {
+	return requestJSON<CurrentUser>('/api/v1/me', fetcher);
+}
+
+/** Create a new workspace owned by the current user. */
+export function createWorkspace(name: string, fetcher: Fetcher = fetch): Promise<Workspace> {
+	return requestJSON<Workspace>('/api/v1/workspaces', fetcher, {
+		method: 'POST',
+		body: JSON.stringify({ name })
+	});
+}
+
+/** Delete a workspace (owner only; must retain at least one workspace). */
+export function deleteWorkspace(id: string, fetcher: Fetcher = fetch): Promise<void> {
+	return requestVoid(`/api/v1/workspaces/${encodeURIComponent(id)}`, fetcher, {
+		method: 'DELETE'
+	});
+}
+
+/** List all workspaces and users (admin only). */
+export function listAdminWorkspaces(fetcher: Fetcher = fetch): Promise<AdminWorkspacesResponse> {
+	return requestJSON<AdminWorkspacesResponse>('/api/v1/admin/workspaces', fetcher);
+}
+
+/** Add a user to a workspace by Tailscale login email (admin only). */
+export function adminAddWorkspaceMember(
+	workspaceId: string,
+	login: string,
+	role: 'member' | 'owner' = 'member',
+	fetcher: Fetcher = fetch
+): Promise<{ members: WorkspaceMember[] }> {
+	return requestJSON(
+		`/api/v1/admin/workspaces/${encodeURIComponent(workspaceId)}/members`,
+		fetcher,
+		{
+			method: 'POST',
+			body: JSON.stringify({ login, role })
+		}
+	);
+}
+
+/** Remove a non-owner member from a workspace (admin only). */
+export function adminRemoveWorkspaceMember(
+	workspaceId: string,
+	userId: string,
+	fetcher: Fetcher = fetch
+): Promise<void> {
+	return requestVoid(
+		`/api/v1/admin/workspaces/${encodeURIComponent(workspaceId)}/members/${encodeURIComponent(userId)}`,
+		fetcher,
+		{ method: 'DELETE' }
+	);
+}
+
+/** List Telegram-to-Tailscale user mappings (admin only). */
+export function listTelegramLinks(fetcher: Fetcher = fetch): Promise<TelegramLink[]> {
+	return requestJSON<{ links?: TelegramLink[] } | TelegramLink[]>(
+		'/api/v1/admin/telegram-links',
+		fetcher
+	).then((body) => unwrapList<TelegramLink>(body, 'links'));
+}
+
+/** Create or update a Telegram user mapping (admin only). */
+export function upsertTelegramLink(
+	input: TelegramLinkInput,
+	fetcher: Fetcher = fetch
+): Promise<TelegramLink> {
+	return requestJSON<TelegramLink>('/api/v1/admin/telegram-links', fetcher, {
+		method: 'PUT',
+		body: JSON.stringify(input)
+	});
+}
+
+/** Remove a Telegram user mapping (admin only). */
+export function deleteTelegramLink(
+	telegramUserId: number,
+	fetcher: Fetcher = fetch
+): Promise<void> {
+	return requestVoid(
+		`/api/v1/admin/telegram-links/${encodeURIComponent(String(telegramUserId))}`,
+		fetcher,
+		{ method: 'DELETE' }
+	);
 }
 
 /** Upload a receipt image. Returns OCR text (Tesseract) and status. */

@@ -7,33 +7,40 @@ import {
 	createToken,
 	createTransaction,
 	createTransfer,
+	createWorkspace,
 	deleteAccount,
 	deleteBudget,
+	deleteTelegramLink,
 	deleteTransaction,
 	getBudget,
 	getBudgetTrend,
 	getDashboard,
+	getMe,
 	getSpendingAnalytics,
 	getTransaction,
 	listAccounts,
 	listBudgets,
 	listTags,
+	listTelegramLinks,
 	listTokens,
 	listTransactions,
 	revokeToken,
 	updateAccount,
 	updateBudget,
 	updateTag,
-	updateTransaction
+	updateTransaction,
+	upsertTelegramLink
 } from './client';
 import type {
 	Account,
 	ApiToken,
 	Budget,
 	BudgetTrend,
+	CurrentUser,
 	Dashboard,
 	SpendingAnalytics,
 	Tag,
+	TelegramLink,
 	Transaction
 } from './types';
 
@@ -560,6 +567,80 @@ describe('token API', () => {
 		const fetcher = vi.fn(async () => new Response(null, { status: 204 }));
 		await expect(revokeToken('tok1', fetcher)).resolves.toBeUndefined();
 		expect(fetcher).toHaveBeenCalledWith('/api/v1/tokens/tok1', {
+			method: 'DELETE',
+			headers: { Accept: 'application/json' }
+		});
+	});
+});
+
+describe('workspace & admin API', () => {
+	const meFixture: CurrentUser = {
+		user_id: 'u1',
+		login: 'admin@example.com',
+		workspace_id: 'ws1',
+		is_admin: true
+	};
+	const linkFixture: TelegramLink = {
+		telegram_user_id: 45730196,
+		user_id: 'u1',
+		tailscale_login: 'admin@example.com',
+		active_workspace_id: 'ws1',
+		active_workspace_name: 'Personal',
+		label: 'Primary',
+		created_at: '2026-12-30T00:00:00Z',
+		updated_at: '2026-12-30T00:00:00Z',
+		workspaces: []
+	};
+
+	it('fetches current user identity', async () => {
+		const fetcher = vi.fn(async () => response(meFixture));
+		await expect(getMe(fetcher)).resolves.toEqual(meFixture);
+		expect(fetcher).toHaveBeenCalledWith('/api/v1/me', {
+			headers: { Accept: 'application/json' }
+		});
+	});
+
+	it('creates a workspace', async () => {
+		const ws = { id: 'ws2', name: 'Household', role: 'owner', created_at: '2026-12-30T00:00:00Z' };
+		const fetcher = vi.fn(async () => response(ws, 201));
+		await expect(createWorkspace('Household', fetcher)).resolves.toEqual(ws);
+		expect(fetcher).toHaveBeenCalledWith('/api/v1/workspaces', {
+			method: 'POST',
+			headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+			body: JSON.stringify({ name: 'Household' })
+		});
+	});
+
+	it('lists, upserts, and deletes Telegram links', async () => {
+		const listFetcher = vi.fn(async () => response({ links: [linkFixture] }));
+		await expect(listTelegramLinks(listFetcher)).resolves.toEqual([linkFixture]);
+
+		const putFetcher = vi.fn(async () => response(linkFixture));
+		await expect(
+			upsertTelegramLink(
+				{
+					telegram_user_id: 45730196,
+					tailscale_login: 'admin@example.com',
+					active_workspace_id: 'ws1',
+					label: 'Primary'
+				},
+				putFetcher
+			)
+		).resolves.toEqual(linkFixture);
+		expect(putFetcher).toHaveBeenCalledWith('/api/v1/admin/telegram-links', {
+			method: 'PUT',
+			headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				telegram_user_id: 45730196,
+				tailscale_login: 'admin@example.com',
+				active_workspace_id: 'ws1',
+				label: 'Primary'
+			})
+		});
+
+		const delFetcher = vi.fn(async () => new Response(null, { status: 204 }));
+		await expect(deleteTelegramLink(45730196, delFetcher)).resolves.toBeUndefined();
+		expect(delFetcher).toHaveBeenCalledWith('/api/v1/admin/telegram-links/45730196', {
 			method: 'DELETE',
 			headers: { Accept: 'application/json' }
 		});

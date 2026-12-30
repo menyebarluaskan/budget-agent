@@ -113,6 +113,8 @@ tokens (`T-502`) are complete.
 | T-501 | Nightly systemd backup timer, parameterized `VACUUM INTO`, and `--keep` retention pruning | `[x]` | `feat(ops): add nightly systemd backup timer and retention pruning` |
 | T-502 | Replace placeholder Bearer auth with HMAC-SHA256 hashed API tokens, scopes, and Settings UI | `[x]` | `feat(auth): add hashed bearer API tokens and Settings UI` |
 | T-503 | Update `TASKS.md` and `README.md` for M4 completion and M5 progress | `[x]` | `docs: update TASKS and README for M4 completion and M5 progress` |
+| T-508a | Multi-workspace create/delete, `ADMIN_TAILSCALE_LOGINS` admin APIs, `telegram_links` table, and Telegram `/workspace` switching | `[x]` | `feat(workspaces): add workspace creation, admin APIs, and Telegram user mapping` |
+| T-508b | Settings UI for Workspaces & Sharing and Admin Telegram user mapping panel | `[x]` | `feat(web): add workspace management and admin Telegram mapping UI` |
 | T-504 | Configure OpenAI-compatible AI provider (`AI_ENABLED=true`) for NL parsing and vision OCR | `[ ]` | |
 | T-505 | CSV/JSON export and import | `[ ]` | |
 | T-506 | Recurring transactions (bills, salary, subscriptions) | `[ ]` | |
@@ -156,3 +158,4 @@ These are recorded as D1–D13 in `docs/TECH_SPEC.md` §16.
 | 2026-11-04 | T-208 added inline tag creation, rename, and color editing to the transaction form. |
 | 2026-11-04 | T-205 added tag spending and monthly trend charts, budget burn-down, and a local what-if simulator. |
 | 2026-12-30 | Deployed v1 (M0–M4) on Tailscale Quadlet; completed Telegram manual parser, credit limits, collapsible filters, nightly backup timer (`T-501`), and hashed API tokens + Settings UI (`T-502`). |
+| 2026-12-30 | Added multi-workspace creation/deletion, `ADMIN_TAILSCALE_LOGINS` admin panel, `telegram_links` mapping, and Telegram `/workspace` switching (`T-508a`, `T-508b`). |

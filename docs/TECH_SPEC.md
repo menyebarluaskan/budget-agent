@@ -224,6 +224,11 @@ it has **at least one** of the budget's tags (OR semantics).
 **`audit_log`** — `id`, `actor`, `action`, `entity_type`, `entity_id`,
 `metadata_json`, `created_at`. AI-assisted writes and auth changes are recorded.
 
+**`telegram_links`** — `telegram_user_id`, `user_id`, `active_workspace_id`,
+`label`, `created_at`, `updated_at`. Maps Telegram user IDs to Tailscale users
+for DB-managed bot allowlisting and per-user `/workspace` switching. Admin
+endpoints (`/api/v1/admin/*`) are gated by `ADMIN_TAILSCALE_LOGINS`.
+
 **`schema_migrations`** — managed by goose.
 
 ### 5.2 Amount and account semantics

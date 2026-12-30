@@ -750,6 +750,75 @@ paths:
           description: Bearer tokens cannot manage API tokens
         "404":
           description: Token not found
+  /api/v1/me:
+    get:
+      summary: Return the authenticated caller's identity and admin status
+      responses:
+        "200":
+          description: Caller identity
+  /api/v1/workspaces:
+    post:
+      summary: Create a new workspace owned by the caller
+      responses:
+        "201":
+          description: Workspace created
+  /api/v1/workspaces/{id}:
+    delete:
+      summary: Delete a workspace (owner only; caller must retain at least one workspace)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Workspace deleted
+  /api/v1/admin/workspaces:
+    get:
+      summary: List all workspaces and users (admin only)
+      responses:
+        "200":
+          description: Workspaces and users
+        "403":
+          description: Admin access required
+  /api/v1/admin/workspaces/{id}/members:
+    post:
+      summary: Add a user to a workspace by Tailscale email (admin only)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "201":
+          description: Updated member list
+        "403":
+          description: Admin access required
+  /api/v1/admin/telegram-links:
+    get:
+      summary: List Telegram-to-Tailscale user mappings (admin only)
+      responses:
+        "200":
+          description: Telegram user mappings
+    put:
+      summary: Create or update a Telegram-to-Tailscale user mapping (admin only)
+      responses:
+        "200":
+          description: Saved Telegram mapping
+  /api/v1/admin/telegram-links/{telegram_user_id}:
+    delete:
+      summary: Delete a Telegram user mapping (admin only)
+      parameters:
+        - name: telegram_user_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "204":
+          description: Mapping deleted
 components:
   schemas:
     Account:

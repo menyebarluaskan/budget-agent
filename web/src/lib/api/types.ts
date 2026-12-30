@@ -292,3 +292,50 @@ export interface ApiTokenCreated {
 	token: ApiToken;
 	plaintext: string;
 }
+
+export interface CurrentUser {
+	user_id: string;
+	login: string;
+	workspace_id: string;
+	is_admin: boolean;
+}
+
+export interface AdminWorkspace {
+	id: string;
+	name: string;
+	owner_user_id: string;
+	owner_login: string;
+	member_count: number;
+	created_at: string;
+}
+
+export interface AdminUser {
+	id: string;
+	login: string;
+	display_name: string;
+	created_at: string;
+}
+
+export interface AdminWorkspacesResponse {
+	workspaces: AdminWorkspace[];
+	users: AdminUser[];
+}
+
+export interface TelegramLink {
+	telegram_user_id: number;
+	user_id: string;
+	tailscale_login: string;
+	active_workspace_id: string;
+	active_workspace_name: string;
+	label: string;
+	created_at: string;
+	updated_at: string;
+	workspaces: Workspace[];
+}
+
+export interface TelegramLinkInput {
+	telegram_user_id: number;
+	tailscale_login: string;
+	active_workspace_id?: string;
+	label?: string;
+}
