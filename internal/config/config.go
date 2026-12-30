@@ -45,6 +45,8 @@ type Config struct {
 
 	TelegramBotToken       string
 	TelegramAllowedUserIDs []string
+	TelegramWorkspaceID    string
+	TelegramTailscaleLogin string
 
 	DefaultCurrency string
 	Timezone        string
@@ -158,6 +160,8 @@ func LoadFrom(getenv func(string) string) (Config, error) {
 
 	cfg.TelegramBotToken = getenv("TELEGRAM_BOT_TOKEN")
 	cfg.TelegramAllowedUserIDs = splitCSV(read("TELEGRAM_ALLOWED_USER_IDS"))
+	cfg.TelegramWorkspaceID = read("TELEGRAM_WORKSPACE_ID")
+	cfg.TelegramTailscaleLogin = read("TELEGRAM_TAILSCALE_LOGIN")
 
 	return cfg, nil
 }

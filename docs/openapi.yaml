@@ -320,6 +320,7 @@ paths:
             enum:
               - manual
               - whatsapp
+              - telegram
               - mcp
               - receipt
               - import
@@ -815,6 +816,7 @@ components:
           enum:
             - manual
             - whatsapp
+            - telegram
             - mcp
             - receipt
             - import
@@ -866,6 +868,7 @@ components:
           enum:
             - manual
             - whatsapp
+            - telegram
             - mcp
             - receipt
             - import
@@ -894,6 +897,7 @@ components:
           enum:
             - manual
             - whatsapp
+            - telegram
             - mcp
             - receipt
             - import

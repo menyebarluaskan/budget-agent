@@ -2,33 +2,61 @@ package telegram
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
-	"budget-agent/internal/ai"
-	"budget-agent/internal/config"
-
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
+	"github.com/google/uuid"
+
+	"budget-agent/internal/accounts"
+	"budget-agent/internal/ai"
+	"budget-agent/internal/audit"
+	"budget-agent/internal/budgets"
+	"budget-agent/internal/config"
+	"budget-agent/internal/ocr"
+	"budget-agent/internal/tags"
+	"budget-agent/internal/transactions"
 )
 
-type Bot struct {
-	api         *tgbotapi.BotAPI
-	token       string
-	allowedIDs  map[int64]bool
-	aiEnabled   bool
-	aiProvider  ai.Provider
-	db          *sql.DB
-	workspaceID string
-	baseURL     string
+const maxReceiptBytes = 10 * 1024 * 1024
+
+type pendingDraft struct {
+	Draft       ai.TransactionDraft
+	WorkspaceID string
+	Currency    string
 }
 
-func NewBot(cfg config.Config, aiProvider ai.Provider, db *sql.DB, workspaceID string) (*Bot, error) {
+type Bot struct {
+	api                 *tgbotapi.BotAPI
+	allowedIDs          map[int64]bool
+	aiEnabled           bool
+	aiProvider          ai.Provider
+	db                  *sql.DB
+	accountsSvc         *accounts.Service
+	tagsSvc             *tags.Service
+	txSvc               *transactions.Service
+	budgetsSvc          *budgets.Service
+	receiptsDir         string
+	defaultCurrency     string
+	explicitWorkspaceID string
+	tailscaleLogin      string
+
+	mu     sync.Mutex
+	drafts map[int64]*pendingDraft
+}
+
+func NewBot(cfg config.Config, aiProvider ai.Provider, db *sql.DB) (*Bot, error) {
 	if cfg.TelegramBotToken == "" {
 		return nil, fmt.Errorf("TELEGRAM_BOT_TOKEN is required")
 	}
@@ -39,27 +67,41 @@ func NewBot(cfg config.Config, aiProvider ai.Provider, db *sql.DB, workspaceID s
 	}
 
 	api.Debug = cfg.LogLevel == slog.LevelDebug
+	return newBotWithDB(cfg, aiProvider, db, api), nil
+}
 
+func newBotWithDB(cfg config.Config, aiProvider ai.Provider, db *sql.DB, api *tgbotapi.BotAPI) *Bot {
 	allowed := make(map[int64]bool)
 	for _, idStr := range cfg.TelegramAllowedUserIDs {
 		var id int64
-		fmt.Sscanf(idStr, "%d", &id)
-		if id != 0 {
+		if _, err := fmt.Sscanf(strings.TrimSpace(idStr), "%d", &id); err == nil && id != 0 {
 			allowed[id] = true
 		}
 	}
 
+	defaultCurrency := cfg.DefaultCurrency
+	if defaultCurrency == "" {
+		defaultCurrency = "IDR"
+	}
+
 	return &Bot{
-		api:         api,
-		token:       cfg.TelegramBotToken,
-		allowedIDs:  allowed,
-		aiEnabled:   cfg.AIEnabled,
-		aiProvider:  aiProvider,
-		db:          db,
-		workspaceID: workspaceID,
-		baseURL:     cfg.BaseURL,
-	}, nil
+		api:                 api,
+		allowedIDs:          allowed,
+		aiEnabled:           cfg.AIEnabled,
+		aiProvider:          aiProvider,
+		db:                  db,
+		accountsSvc:         accounts.NewService(db),
+		tagsSvc:             tags.NewService(db),
+		txSvc:               transactions.NewService(db),
+		budgetsSvc:          budgets.NewService(db),
+		receiptsDir:         cfg.ReceiptsDir,
+		defaultCurrency:     defaultCurrency,
+		explicitWorkspaceID: cfg.TelegramWorkspaceID,
+		tailscaleLogin:      cfg.TelegramTailscaleLogin,
+		drafts:              make(map[int64]*pendingDraft),
+	}
 }
+
 func (b *Bot) Start(ctx context.Context) error {
 	slog.Info("Telegram bot started", "username", b.api.Self.UserName)
 
@@ -77,11 +119,24 @@ func (b *Bot) Start(ctx context.Context) error {
 			if !ok {
 				return fmt.Errorf("updates channel closed")
 			}
+			if update.CallbackQuery != nil {
+				if update.CallbackQuery.From == nil || !b.isAllowed(update.CallbackQuery.From.ID) {
+					if update.CallbackQuery.From != nil {
+						slog.Warn("Unauthorized Telegram callback", "user_id", update.CallbackQuery.From.ID, "username", update.CallbackQuery.From.UserName)
+					}
+					b.answerCallback(update.CallbackQuery.ID, "Not authorized.")
+					continue
+				}
+				go b.HandleCallback(ctx, update.CallbackQuery)
+				continue
+			}
 			if update.Message == nil {
 				continue
 			}
-			if !b.isAllowed(update.Message.From.ID) {
-				slog.Warn("Unauthorized Telegram user", "user_id", update.Message.From.ID, "username", update.Message.From.UserName)
+			if update.Message.From == nil || !b.isAllowed(update.Message.From.ID) {
+				if update.Message.From != nil {
+					slog.Warn("Unauthorized Telegram user", "user_id", update.Message.From.ID, "username", update.Message.From.UserName)
+				}
 				b.sendMessage(update.Message.Chat.ID, "❌ You are not authorized to use this bot.")
 				continue
 			}
@@ -95,6 +150,32 @@ func (b *Bot) isAllowed(userID int64) bool {
 		return true // No allowlist configured = allow all (dev mode)
 	}
 	return b.allowedIDs[userID]
+}
+
+func (b *Bot) resolveWorkspaceID(ctx context.Context) (string, error) {
+	if b.explicitWorkspaceID != "" {
+		return b.explicitWorkspaceID, nil
+	}
+	if b.tailscaleLogin != "" {
+		wsID, err := accounts.EnsurePersonalWorkspace(ctx, b.db, b.tailscaleLogin)
+		if err != nil {
+			return "", err
+		}
+		if wsID != "" {
+			return wsID, nil
+		}
+	}
+	if b.db != nil {
+		var wsID string
+		err := b.db.QueryRowContext(ctx, `SELECT id FROM workspaces WHERE id <> 'default' ORDER BY created_at ASC LIMIT 1`).Scan(&wsID)
+		if err == nil && wsID != "" {
+			return wsID, nil
+		}
+		if err != nil && err != sql.ErrNoRows {
+			return "", err
+		}
+	}
+	return "default", nil
 }
 
 func (b *Bot) handleMessage(ctx context.Context, msg *tgbotapi.Message) {
@@ -121,22 +202,96 @@ func (b *Bot) handleText(ctx context.Context, msg *tgbotapi.Message) {
 		return
 	}
 
-	// Natural language transaction parsing
+	// Pending draft text confirmations (yes/no).
+	if pending := b.getDraft(msg.From.ID); pending != nil {
+		switch strings.ToLower(text) {
+		case "yes", "y", "confirm":
+			tx, err := b.createTransaction(ctx, pending.WorkspaceID, &pending.Draft)
+			if err != nil {
+				b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to save transaction: %v", err))
+				return
+			}
+			b.clearDraft(msg.From.ID)
+			b.sendMessage(msg.Chat.ID, fmt.Sprintf("✅ Transaction saved! (ID: %s)", tx.ID))
+			return
+		case "no", "n", "cancel":
+			b.clearDraft(msg.From.ID)
+			b.sendMessage(msg.Chat.ID, "❌ Cancelled.")
+			return
+		}
+	}
+
+	// Natural language parsing when AI is enabled, otherwise deterministic manual parser.
 	if b.aiEnabled && b.aiProvider != nil {
 		b.parseAndConfirmTransaction(ctx, msg, text)
-	} else {
-		b.sendMessage(msg.Chat.ID, "🤖 AI parsing is not enabled. Use /help for manual entry.")
+		return
 	}
+	b.parseManualAndConfirm(ctx, msg, text)
 }
 
-func (b *Bot) handleCommand(ctx context.Context, msg *tgbotapi.Message, cmd string) {
-	switch {
-	case cmd == "/start" || cmd == "/help":
+func normalizeCommand(text string) (string, string) {
+	parts := strings.Fields(text)
+	if len(parts) == 0 {
+		return "", ""
+	}
+	cmd := parts[0]
+	if idx := strings.Index(cmd, "@"); idx != -1 {
+		cmd = cmd[:idx]
+	}
+	cmd = strings.ToLower(cmd)
+	args := strings.TrimSpace(strings.TrimPrefix(text, parts[0]))
+	return cmd, args
+}
+
+func (b *Bot) handleCommand(ctx context.Context, msg *tgbotapi.Message, text string) {
+	cmd, args := normalizeCommand(text)
+	switch cmd {
+	case "/start", "/help":
 		b.sendHelp(msg.Chat.ID)
-	case cmd == "/accounts":
-		b.listAccounts(ctx, msg.Chat.ID)
-	case cmd == "/budgets":
-		b.listBudgets(ctx, msg.Chat.ID)
+	case "/add":
+		if args == "" {
+			b.sendMessage(msg.Chat.ID, "Usage: /add coffee 15k @Wallet #food")
+			return
+		}
+		b.parseManualAndConfirm(ctx, msg, args)
+	case "/accounts":
+		wsID, err := b.resolveWorkspaceID(ctx)
+		if err != nil {
+			b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to resolve workspace: %v", err))
+			return
+		}
+		out, err := b.formatAccounts(ctx, wsID)
+		if err != nil {
+			b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to fetch accounts: %v", err))
+			return
+		}
+		b.sendMarkdown(msg.Chat.ID, out)
+	case "/budgets":
+		wsID, err := b.resolveWorkspaceID(ctx)
+		if err != nil {
+			b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to resolve workspace: %v", err))
+			return
+		}
+		out, err := b.formatBudgets(ctx, wsID, time.Now().UTC())
+		if err != nil {
+			b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to fetch budgets: %v", err))
+			return
+		}
+		b.sendMarkdown(msg.Chat.ID, out)
+	case "/recent":
+		wsID, err := b.resolveWorkspaceID(ctx)
+		if err != nil {
+			b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to resolve workspace: %v", err))
+			return
+		}
+		out, err := b.formatRecent(ctx, wsID)
+		if err != nil {
+			b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to fetch recent transactions: %v", err))
+			return
+		}
+		b.sendMarkdown(msg.Chat.ID, out)
+	case "/ai":
+		b.handleAIReceiptCommand(ctx, msg, args)
 	default:
 		b.sendMessage(msg.Chat.ID, "Unknown command. Use /help for available commands.")
 	}
@@ -145,35 +300,97 @@ func (b *Bot) handleCommand(ctx context.Context, msg *tgbotapi.Message, cmd stri
 func (b *Bot) sendHelp(chatID int64) {
 	text := `🤖 *Budget Agent Commands*
 
-*Natural Language:*
-Just type a transaction like:
-• "coffee 15000 at Starbucks"
-• "salary 5000000 to Savings"
-• "groceries -25000 from Wallet tag:food"
+*Quick Entry (works without AI):*
+Just send a message or use /add:
+• ` + "`coffee 15k`" + `
+• ` + "`-25000 groceries @Wallet #food #daily`" + `
+• ` + "`+5jt salary @Savings #income`" + `
+• ` + "`salary 5000000 to Savings`" + `
+• ` + "`makan 25.5rb yesterday`" + `
+• ` + "`coffee 15k date:2026-12-01`" + `
 
 *Commands:*
-/help — Show this help
+/add <text> — Parse and confirm a transaction
 /accounts — List accounts with balances
 /budgets — Show active budgets
+/recent — Show the last 5 transactions
+/ai <receipt\_id> — Parse an uploaded receipt with AI
+/help — Show this help
 
 *Receipts:*
-Send a photo of a receipt — I'll extract the text and ask if you want AI parsing.
+Send a photo of a receipt — I'll store it and run local OCR if available.
 
-*Notes:*
-• Amounts are in minor units (IDR = rupiah)
-• Negative = expense, positive = income
-• Tag with "tag:name" syntax`
+*Tips:*
+• Use ` + "`-`" + ` for expenses, ` + "`+`" + ` for income (default is expense unless an income word like ` + "`salary`" + `/` + "`gaji`" + ` is used)
+• Shorthand supported: ` + "`k`" + `/` + "`rb`" + ` (×1,000), ` + "`m`" + `/` + "`jt`" + ` (×1,000,000)
+• Accounts: ` + "`@Wallet`" + ` or ` + "`@\"My Bank\"`" + ` (defaults to first active account)
+• Tags: ` + "`#food`" + ` or ` + "`tag:food`" + ` (auto-created if missing)`
 	b.sendMarkdown(chatID, text)
 }
+
+func (b *Bot) parseManualAndConfirm(ctx context.Context, msg *tgbotapi.Message, text string) {
+	wsID, err := b.resolveWorkspaceID(ctx)
+	if err != nil {
+		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to resolve workspace: %v", err))
+		return
+	}
+
+	accs, err := b.accountsSvc.List(ctx, wsID)
+	if err != nil {
+		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to load accounts: %v", err))
+		return
+	}
+
+	var accountNames []string
+	defaultCurrency := b.defaultCurrency
+	for _, a := range accs {
+		if a.Archived {
+			continue
+		}
+		accountNames = append(accountNames, a.Name)
+	}
+
+	draft, err := ParseManualTransaction(text, defaultCurrency, accountNames, time.Now().UTC())
+	if err != nil {
+		b.sendMessage(msg.Chat.ID, "Could not parse transaction. Try: coffee 15k, -25000 lunch @Wallet #food, or +5jt salary. Use /help for examples.")
+		return
+	}
+
+	// Determine display currency from matched or default active account.
+	displayCurrency := b.resolveCurrency(accs, draft.AccountName)
+	b.sendConfirmation(msg.Chat.ID, msg.From.ID, wsID, displayCurrency, draft)
+}
+
 func (b *Bot) parseAndConfirmTransaction(ctx context.Context, msg *tgbotapi.Message, text string) {
-	accounts, _ := b.getAccountsForAI(ctx)
-	tags, _ := b.getTagsForAI(ctx)
+	wsID, err := b.resolveWorkspaceID(ctx)
+	if err != nil {
+		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to resolve workspace: %v", err))
+		return
+	}
+
+	accs, err := b.accountsSvc.List(ctx, wsID)
+	if err != nil {
+		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to load accounts: %v", err))
+		return
+	}
+	var accountNames []string
+	for _, a := range accs {
+		if !a.Archived {
+			accountNames = append(accountNames, a.Name)
+		}
+	}
+
+	tagList, _ := b.tagsSvc.List(ctx, wsID)
+	tagNames := make([]string, len(tagList))
+	for i, t := range tagList {
+		tagNames[i] = t.Name
+	}
 
 	draft, err := b.aiProvider.ParseTransaction(ctx, ai.ParseInput{
 		Text:     text,
-		Accounts: accounts,
-		TagNames: tags,
-		Currency: "IDR",
+		Accounts: accountNames,
+		TagNames: tagNames,
+		Currency: b.defaultCurrency,
 	})
 	if err != nil {
 		slog.Error("AI parse failed", "error", err)
@@ -186,84 +403,195 @@ func (b *Bot) parseAndConfirmTransaction(ctx context.Context, msg *tgbotapi.Mess
 		return
 	}
 
+	displayCurrency := b.resolveCurrency(accs, draft.AccountName)
+	b.sendConfirmation(msg.Chat.ID, msg.From.ID, wsID, displayCurrency, draft)
+}
+
+func (b *Bot) resolveCurrency(accs []accounts.Account, accountName string) string {
+	for _, a := range accs {
+		if a.Archived {
+			continue
+		}
+		if accountName != "" && strings.EqualFold(a.Name, accountName) {
+			return a.Currency
+		}
+	}
+	for _, a := range accs {
+		if !a.Archived && a.Currency != "" {
+			return a.Currency
+		}
+	}
+	return b.defaultCurrency
+}
+
+func (b *Bot) sendConfirmation(chatID, userID int64, wsID, currency string, draft ai.TransactionDraft) {
 	accountName := draft.AccountName
 	if accountName == "" {
-		accountName = "Unknown"
+		accountName = "(default account)"
 	}
-	amountStr := formatAmount(draft.AmountMinor)
-	tagsStr := ""
+	occurredAt := draft.OccurredAt
+	if occurredAt == "" {
+		occurredAt = time.Now().UTC().Format(time.RFC3339)
+		draft.OccurredAt = occurredAt
+	}
+
+	amountStr := formatMoney(draft.AmountMinor, currency, true)
+	var details strings.Builder
+	fmt.Fprintf(&details, "✅ *Confirm Transaction*\n\n")
+	fmt.Fprintf(&details, "💰 %s\n", escapeMarkdown(amountStr))
+	fmt.Fprintf(&details, "📝 %s\n", escapeMarkdown(draft.Description))
+	if draft.Notes != "" {
+		fmt.Fprintf(&details, "🗒 %s\n", escapeMarkdown(draft.Notes))
+	}
+	fmt.Fprintf(&details, "🏦 Account: %s\n", escapeMarkdown(accountName))
 	if len(draft.TagNames) > 0 {
-		tagsStr = "\n🏷 Tags: " + strings.Join(draft.TagNames, ", ")
+		escapedTags := make([]string, len(draft.TagNames))
+		for i, t := range draft.TagNames {
+			escapedTags[i] = escapeMarkdown(t)
+		}
+		fmt.Fprintf(&details, "🏷 Tags: %s\n", strings.Join(escapedTags, ", "))
 	}
+	fmt.Fprintf(&details, "📅 %s\n\n", escapeMarkdown(formatShortDate(occurredAt)))
+	details.WriteString("Tap below or reply *yes* to save, *no* to cancel.")
 
-	confirmText := fmt.Sprintf(`✅ *Confirm Transaction*
-
-💰 %s %s
-📝 %s
-🏦 Account: %s%s
-📅 %s
-
-Reply with *yes* to confirm, *no* to cancel, or edit details.`,
-		amountStr, draft.Description, draft.Notes, accountName, tagsStr, draft.OccurredAt)
-
-	b.storeDraft(msg.From.ID, &draft)
+	b.storeDraft(userID, &pendingDraft{
+		Draft:       draft,
+		WorkspaceID: wsID,
+		Currency:    currency,
+	})
 
 	keyboard := tgbotapi.NewInlineKeyboardMarkup(
 		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("✅ Yes, save", fmt.Sprintf("confirm_tx:%d", msg.From.ID)),
-			tgbotapi.NewInlineKeyboardButtonData("❌ Cancel", fmt.Sprintf("cancel_tx:%d", msg.From.ID)),
+			tgbotapi.NewInlineKeyboardButtonData("✅ Yes, save", fmt.Sprintf("confirm_tx:%d", userID)),
+			tgbotapi.NewInlineKeyboardButtonData("❌ Cancel", fmt.Sprintf("cancel_tx:%d", userID)),
 		),
 	)
 
-	b.sendMarkdownWithKeyboard(msg.Chat.ID, confirmText, keyboard)
+	b.sendMarkdownWithKeyboard(chatID, details.String(), keyboard)
+}
+
+func (b *Bot) handleAIReceiptCommand(ctx context.Context, msg *tgbotapi.Message, args string) {
+	receiptID := strings.TrimSpace(args)
+	if receiptID == "" {
+		b.sendMessage(msg.Chat.ID, "Usage: /ai <receipt_id>")
+		return
+	}
+	if !b.aiEnabled || b.aiProvider == nil {
+		b.sendMessage(msg.Chat.ID, "🤖 AI processing is disabled (AI_ENABLED=false). You can still log transactions manually with /add or by sending text like: coffee 15k")
+		return
+	}
+
+	wsID, err := b.resolveWorkspaceID(ctx)
+	if err != nil {
+		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to resolve workspace: %v", err))
+		return
+	}
+
+	var storedPath, mime, ocrText string
+	err = b.db.QueryRowContext(ctx, `
+		SELECT stored_path, mime_type, ocr_text FROM receipts WHERE id = ? AND workspace_id = ?`,
+		receiptID, wsID).Scan(&storedPath, &mime, &ocrText)
+	if err != nil {
+		b.sendMessage(msg.Chat.ID, "❌ Receipt not found.")
+		return
+	}
+
+	var receiptDraft ai.ReceiptDraft
+	var derr error
+	if (mime == "image/jpeg" || mime == "image/png" || mime == "image/webp") && storedPath != "" {
+		data, rerr := os.ReadFile(storedPath)
+		if rerr != nil {
+			b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to read receipt file: %v", rerr))
+			return
+		}
+		receiptDraft, derr = b.aiProvider.ExtractReceipt(ctx, data, mime)
+	} else if ocrText != "" {
+		receiptDraft, derr = b.aiProvider.ParseReceiptText(ctx, ocrText)
+	} else {
+		b.sendMessage(msg.Chat.ID, "❌ No image or OCR text available for AI processing.")
+		return
+	}
+
+	status := "done"
+	ocrJSON := ""
+	if derr != nil {
+		status = "failed"
+		_, _ = b.db.ExecContext(ctx, `UPDATE receipts SET ocr_status=?, ocr_json=? WHERE id=?`, status, ocrJSON, receiptID)
+		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ AI receipt parsing failed: %v", derr))
+		return
+	}
+	if raw, err := json.Marshal(receiptDraft); err == nil {
+		ocrJSON = string(raw)
+	}
+	_, _ = b.db.ExecContext(ctx, `UPDATE receipts SET ocr_status=?, ocr_json=? WHERE id=?`, status, ocrJSON, receiptID)
+	_ = audit.Log(ctx, b.db, audit.Entry{
+		WorkspaceID: wsID,
+		Actor:       "telegram",
+		Action:      "receipt.ai_processed",
+		EntityType:  "receipt",
+		EntityID:    receiptID,
+	})
+
+	amount := receiptDraft.TotalMinor
+	if amount > 0 {
+		amount = -amount
+	}
+	desc := receiptDraft.Merchant
+	if desc == "" {
+		desc = "Receipt"
+	}
+	occurredAt := receiptDraft.OccurredAt
+	if occurredAt == "" {
+		occurredAt = time.Now().UTC().Format(time.RFC3339)
+	}
+
+	draft := ai.TransactionDraft{
+		AmountMinor: amount,
+		OccurredAt:  occurredAt,
+		Description: desc,
+		Notes:       strings.Join(receiptDraft.LineItems, "\n"),
+		TagNames:    receiptDraft.TagNames,
+		Confidence:  1.0,
+	}
+	accs, _ := b.accountsSvc.List(ctx, wsID)
+	b.sendConfirmation(msg.Chat.ID, msg.From.ID, wsID, b.resolveCurrency(accs, ""), draft)
 }
 
 func (b *Bot) handlePhoto(ctx context.Context, msg *tgbotapi.Message) {
 	photo := msg.Photo[len(msg.Photo)-1]
 
-	fileURL, err := b.api.GetFileDirectURL(photo.FileID)
-	if err != nil {
-		slog.Error("Get file URL failed", "error", err)
-		b.sendMessage(msg.Chat.ID, "❌ Failed to get photo")
-		return
-	}
-
-	resp, err := http.Get(fileURL)
+	data, mime, err := b.downloadTelegramFile(ctx, photo.FileID)
 	if err != nil {
 		slog.Error("Download photo failed", "error", err)
-		b.sendMessage(msg.Chat.ID, "❌ Failed to download photo")
+		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ %v", err))
 		return
 	}
-	defer resp.Body.Close()
-
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		slog.Error("Read photo failed", "error", err)
-		b.sendMessage(msg.Chat.ID, "❌ Failed to read photo")
-		return
-	}
-
-	mime := http.DetectContentType(data)
 	if !strings.HasPrefix(mime, "image/") {
 		b.sendMessage(msg.Chat.ID, "❌ Not an image")
 		return
 	}
 
-	receiptID, ocrText, err := b.uploadReceipt(ctx, data, mime)
+	wsID, err := b.resolveWorkspaceID(ctx)
 	if err != nil {
-		slog.Error("Upload receipt failed", "error", err)
+		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to resolve workspace: %v", err))
+		return
+	}
+
+	receiptID, ocrText, err := b.storeReceipt(ctx, wsID, data, mime)
+	if err != nil {
+		slog.Error("Store receipt failed", "error", err)
 		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Upload failed: %v", err))
 		return
 	}
 
-	response := fmt.Sprintf(`📸 *Receipt uploaded*
-
-🆔 Receipt ID: %s
-📄 OCR Text:
-%s
-
-Send /ai %s to parse with AI, or reply with transaction details.`, receiptID, truncate(ocrText, 500), receiptID)
-
+	var response string
+	if ocrText != "" {
+		response = fmt.Sprintf("📸 *Receipt uploaded*\n\n🆔 Receipt ID: `%s`\n📄 OCR Text:\n%s\n\nSend `/ai %s` to parse with AI, or send transaction details manually.",
+			receiptID, escapeMarkdown(truncate(ocrText, 500)), receiptID)
+	} else {
+		response = fmt.Sprintf("📸 *Receipt uploaded*\n\n🆔 Receipt ID: `%s`\nLocal OCR is unavailable on this server.\n\nSend `/ai %s` when AI is enabled, or reply with transaction details (e.g. `coffee 15k`).",
+			receiptID, receiptID)
+	}
 	b.sendMarkdown(msg.Chat.ID, response)
 }
 
@@ -273,94 +601,152 @@ func (b *Bot) handleDocument(ctx context.Context, msg *tgbotapi.Message) {
 		return
 	}
 
-	fileURL, err := b.api.GetFileDirectURL(doc.FileID)
+	data, mime, err := b.downloadTelegramFile(ctx, doc.FileID)
 	if err != nil {
-		b.sendMessage(msg.Chat.ID, "❌ Failed to get document")
+		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ %v", err))
+		return
+	}
+	if !strings.HasPrefix(mime, "image/") {
+		mime = doc.MimeType
+	}
+
+	wsID, err := b.resolveWorkspaceID(ctx)
+	if err != nil {
+		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to resolve workspace: %v", err))
 		return
 	}
 
-	resp, err := http.Get(fileURL)
-	if err != nil {
-		b.sendMessage(msg.Chat.ID, "❌ Failed to download document")
-		return
-	}
-	defer resp.Body.Close()
-
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		b.sendMessage(msg.Chat.ID, "❌ Failed to read document")
-		return
-	}
-
-	receiptID, ocrText, err := b.uploadReceipt(ctx, data, doc.MimeType)
+	receiptID, ocrText, err := b.storeReceipt(ctx, wsID, data, mime)
 	if err != nil {
 		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Upload failed: %v", err))
 		return
 	}
 
-	response := fmt.Sprintf(`📎 *Document uploaded*
-
-🆔 Receipt ID: %s
-📄 OCR Text:
-%s
-
-Send /ai %s to parse with AI.`, receiptID, truncate(ocrText, 500), receiptID)
-
+	var response string
+	if ocrText != "" {
+		response = fmt.Sprintf("📎 *Document uploaded*\n\n🆔 Receipt ID: `%s`\n📄 OCR Text:\n%s\n\nSend `/ai %s` to parse with AI.",
+			receiptID, escapeMarkdown(truncate(ocrText, 500)), receiptID)
+	} else {
+		response = fmt.Sprintf("📎 *Document uploaded*\n\n🆔 Receipt ID: `%s`\nLocal OCR is unavailable on this server.\n\nSend `/ai %s` when AI is enabled.",
+			receiptID, receiptID)
+	}
 	b.sendMarkdown(msg.Chat.ID, response)
 }
 
-func (b *Bot) uploadReceipt(ctx context.Context, data []byte, mime string) (string, string, error) {
-	req, err := http.NewRequestWithContext(ctx, "POST", b.baseURL+"/api/v1/receipts", strings.NewReader(string(data)))
+func (b *Bot) downloadTelegramFile(ctx context.Context, fileID string) ([]byte, string, error) {
+	fileURL, err := b.api.GetFileDirectURL(fileID)
 	if err != nil {
-		return "", "", err
+		return nil, "", fmt.Errorf("failed to get file URL")
 	}
-	req.Header.Set("Content-Type", mime)
-	req.Header.Set("X-Workspace-Id", b.workspaceID)
 
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fileURL, nil)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to build download request")
+	}
 	client := &http.Client{Timeout: 30 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", "", err
+		return nil, "", fmt.Errorf("failed to download file")
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode >= 400 {
-		body, _ := io.ReadAll(resp.Body)
-		return "", "", fmt.Errorf("upload failed: %s", string(body))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxReceiptBytes+1))
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to read file")
+	}
+	if len(data) == 0 {
+		return nil, "", fmt.Errorf("empty file")
+	}
+	if len(data) > maxReceiptBytes {
+		return nil, "", fmt.Errorf("file exceeds 10 MiB limit")
 	}
 
-	var result struct {
-		ReceiptID string `json:"receipt_id"`
-		OCRText   string `json:"ocr_text"`
-		OCRStatus string `json:"ocr_status"`
+	mime := http.DetectContentType(data)
+	return data, mime, nil
+}
+
+func (b *Bot) storeReceipt(ctx context.Context, wsID string, data []byte, mime string) (string, string, error) {
+	if mime != "image/jpeg" && mime != "image/png" && mime != "image/webp" && mime != "image/heic" && mime != "image/heif" {
+		return "", "", fmt.Errorf("unsupported image type: %s", mime)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+
+	h := sha256.Sum256(data)
+	sha := hex.EncodeToString(h[:])
+
+	storedPath := ""
+	if b.receiptsDir != "" {
+		if err := os.MkdirAll(b.receiptsDir, 0755); err != nil {
+			return "", "", fmt.Errorf("create receipts dir: %w", err)
+		}
+		storedPath = filepath.Join(b.receiptsDir, sha)
+		if _, err := os.Stat(storedPath); os.IsNotExist(err) {
+			if err := os.WriteFile(storedPath, data, 0644); err != nil {
+				return "", "", fmt.Errorf("store file: %w", err)
+			}
+		}
+	}
+
+	id := uuid.NewString()
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := b.db.ExecContext(ctx, `
+		INSERT INTO receipts (id, workspace_id, stored_path, mime_type, byte_size, sha256, ocr_status, created_at)
+		VALUES (?,?,?,?,?,?,?,?)`,
+		id, wsID, storedPath, mime, len(data), sha, "pending", now)
+	if err != nil {
 		return "", "", err
 	}
 
-	return result.ReceiptID, result.OCRText, nil
+	rawText := ""
+	if ocr.Available() && storedPath != "" {
+		rawText = ocr.ExtractText(storedPath)
+	}
+
+	status := "pending"
+	if rawText != "" {
+		if b.aiEnabled && (mime == "image/jpeg" || mime == "image/png" || mime == "image/webp") {
+			status = "pending_ai"
+		} else {
+			status = "done"
+		}
+	}
+	_, _ = b.db.ExecContext(ctx, `UPDATE receipts SET ocr_status=?, ocr_text=?, ocr_json=? WHERE id=?`, status, rawText, "", id)
+	_ = audit.Log(ctx, b.db, audit.Entry{
+		WorkspaceID: wsID,
+		Actor:       "telegram",
+		Action:      "receipt.uploaded",
+		EntityType:  "receipt",
+		EntityID:    id,
+	})
+	return id, rawText, nil
 }
 
 func (b *Bot) HandleCallback(ctx context.Context, callback *tgbotapi.CallbackQuery) {
+	if callback == nil || callback.From == nil || callback.Message == nil {
+		return
+	}
 	data := callback.Data
 	chatID := callback.Message.Chat.ID
 	userID := callback.From.ID
 
 	if strings.HasPrefix(data, "confirm_tx:") {
-		draft := b.getDraft(userID)
-		if draft == nil {
+		pending := b.getDraft(userID)
+		if pending == nil {
 			b.answerCallback(callback.ID, "Draft expired")
 			return
 		}
 
-		txID, err := b.createTransaction(ctx, draft)
+		tx, err := b.createTransaction(ctx, pending.WorkspaceID, &pending.Draft)
 		if err != nil {
 			b.answerCallback(callback.ID, "Failed: "+err.Error())
+			b.sendMessage(chatID, fmt.Sprintf("❌ Failed to save transaction: %v", err))
 			return
 		}
 
 		b.clearDraft(userID)
-		b.editMessage(chatID, callback.Message.MessageID, fmt.Sprintf("✅ Transaction saved! (ID: %s)", txID))
+		b.editMessage(chatID, callback.Message.MessageID, fmt.Sprintf("✅ Transaction saved!\n%s — %s\nID: `%s`",
+			escapeMarkdown(formatMoney(tx.AmountMinor, pending.Currency, true)),
+			escapeMarkdown(tx.Description),
+			tx.ID))
 		b.answerCallback(callback.ID, "Saved!")
 		return
 	}
@@ -375,263 +761,303 @@ func (b *Bot) HandleCallback(ctx context.Context, callback *tgbotapi.CallbackQue
 	b.answerCallback(callback.ID, "Unknown action")
 }
 
-func (b *Bot) createTransaction(ctx context.Context, draft *ai.TransactionDraft) (string, error) {
-	accountID, err := b.resolveAccountID(ctx, draft.AccountName)
+func (b *Bot) createTransaction(ctx context.Context, wsID string, draft *ai.TransactionDraft) (transactions.Transaction, error) {
+	accs, err := b.accountsSvc.List(ctx, wsID)
 	if err != nil {
-		return "", fmt.Errorf("resolve account: %w", err)
+		return transactions.Transaction{}, fmt.Errorf("list accounts: %w", err)
 	}
 
-	tagIDs, err := b.resolveTagIDs(ctx, draft.TagNames)
-	if err != nil {
-		return "", fmt.Errorf("resolve tags: %w", err)
-	}
-
-	payload := map[string]interface{}{
-		"account_id":   accountID,
-		"amount_minor": draft.AmountMinor,
-		"occurred_at":  draft.OccurredAt,
-		"description":  draft.Description,
-		"notes":        draft.Notes,
-		"source":       "telegram",
-		"tag_ids":      tagIDs,
-	}
-
-	body, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, "POST", b.baseURL+"/api/v1/transactions", strings.NewReader(string(body)))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Workspace-Id", b.workspaceID)
-
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 400 {
-		b, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("%s", string(b))
-	}
-
-	var result struct {
-		ID string `json:"id"`
-	}
-	json.NewDecoder(resp.Body).Decode(&result)
-	return result.ID, nil
-}
-
-func (b *Bot) resolveAccountID(ctx context.Context, name string) (string, error) {
-	req, _ := http.NewRequestWithContext(ctx, "GET", b.baseURL+"/api/v1/accounts", nil)
-	req.Header.Set("X-Workspace-Id", b.workspaceID)
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	var result struct {
-		Accounts []struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
+	var active []accounts.Account
+	for _, a := range accs {
+		if !a.Archived {
+			active = append(active, a)
 		}
 	}
-	json.NewDecoder(resp.Body).Decode(&result)
-	for _, a := range result.Accounts {
-		if strings.EqualFold(a.Name, name) {
-			return a.ID, nil
+	if len(active) == 0 {
+		return transactions.Transaction{}, fmt.Errorf("no accounts found — please create an account in the web UI first")
+	}
+
+	var selected accounts.Account
+	if draft.AccountName == "" {
+		selected = active[0]
+	} else {
+		found := false
+		for _, a := range active {
+			if strings.EqualFold(a.Name, draft.AccountName) {
+				selected = a
+				found = true
+				break
+			}
+		}
+		if !found {
+			return transactions.Transaction{}, fmt.Errorf("account not found: %s", draft.AccountName)
 		}
 	}
-	return "", fmt.Errorf("account not found: %s", name)
+
+	tagIDs, err := b.resolveOrCreateTagIDs(ctx, wsID, draft.TagNames)
+	if err != nil {
+		return transactions.Transaction{}, fmt.Errorf("resolve tags: %w", err)
+	}
+
+	occurredAt := draft.OccurredAt
+	if occurredAt == "" {
+		occurredAt = time.Now().UTC().Format(time.RFC3339)
+	}
+
+	tx, err := b.txSvc.Create(ctx, transactions.CreateInput{
+		WorkspaceID: wsID,
+		AccountID:   selected.ID,
+		AmountMinor: draft.AmountMinor,
+		OccurredAt:  occurredAt,
+		Description: draft.Description,
+		Notes:       draft.Notes,
+		Source:      "telegram",
+		TagIDs:      tagIDs,
+	})
+	if err != nil {
+		return transactions.Transaction{}, err
+	}
+
+	_ = audit.Log(ctx, b.db, audit.Entry{
+		WorkspaceID: wsID,
+		Actor:       "telegram",
+		Action:      "transaction.created",
+		EntityType:  "transaction",
+		EntityID:    tx.ID,
+	})
+	return tx, nil
 }
 
-func (b *Bot) resolveTagIDs(ctx context.Context, names []string) ([]string, error) {
+func (b *Bot) resolveOrCreateTagIDs(ctx context.Context, wsID string, names []string) ([]string, error) {
 	if len(names) == 0 {
 		return nil, nil
 	}
-	req, _ := http.NewRequestWithContext(ctx, "GET", b.baseURL+"/api/v1/tags", nil)
-	req.Header.Set("X-Workspace-Id", b.workspaceID)
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Do(req)
+
+	existing, err := b.tagsSvc.List(ctx, wsID)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
 
-	var result struct {
-		Tags []struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-		}
-	}
-	json.NewDecoder(resp.Body).Decode(&result)
-
-	nameToID := make(map[string]string)
-	for _, t := range result.Tags {
+	nameToID := make(map[string]string, len(existing))
+	for _, t := range existing {
 		nameToID[strings.ToLower(t.Name)] = t.ID
 	}
 
+	seen := make(map[string]bool)
 	var ids []string
-	for _, n := range names {
-		if id, ok := nameToID[strings.ToLower(n)]; ok {
+	for _, raw := range names {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		key := strings.ToLower(name)
+		id, ok := nameToID[key]
+		if !ok {
+			created, cerr := b.tagsSvc.Create(ctx, tags.CreateInput{
+				WorkspaceID: wsID,
+				Name:        name,
+			})
+			if cerr != nil {
+				return nil, cerr
+			}
+			id = created.ID
+			nameToID[key] = id
+		}
+		if !seen[id] {
+			seen[id] = true
 			ids = append(ids, id)
 		}
 	}
 	return ids, nil
 }
 
-func (b *Bot) getAccountsForAI(ctx context.Context) ([]string, error) {
-	req, _ := http.NewRequestWithContext(ctx, "GET", b.baseURL+"/api/v1/accounts", nil)
-	req.Header.Set("X-Workspace-Id", b.workspaceID)
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Do(req)
+func (b *Bot) formatAccounts(ctx context.Context, wsID string) (string, error) {
+	accs, err := b.accountsSvc.List(ctx, wsID)
 	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	var result struct {
-		Accounts []struct{ Name string }
-	}
-	json.NewDecoder(resp.Body).Decode(&result)
-	names := make([]string, len(result.Accounts))
-	for i, a := range result.Accounts {
-		names[i] = a.Name
-	}
-	return names, nil
-}
-
-func (b *Bot) getTagsForAI(ctx context.Context) ([]string, error) {
-	req, _ := http.NewRequestWithContext(ctx, "GET", b.baseURL+"/api/v1/tags", nil)
-	req.Header.Set("X-Workspace-Id", b.workspaceID)
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	var result struct {
-		Tags []struct{ Name string }
-	}
-	json.NewDecoder(resp.Body).Decode(&result)
-	names := make([]string, len(result.Tags))
-	for i, t := range result.Tags {
-		names[i] = t.Name
-	}
-	return names, nil
-}
-
-func (b *Bot) listAccounts(ctx context.Context, chatID int64) {
-	req, _ := http.NewRequestWithContext(ctx, "GET", b.baseURL+"/api/v1/accounts", nil)
-	req.Header.Set("X-Workspace-Id", b.workspaceID)
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		b.sendMessage(chatID, "❌ Failed to fetch accounts")
-		return
-	}
-	defer resp.Body.Close()
-
-	var result struct {
-		Accounts []struct {
-			Name         string `json:"name"`
-			Type         string `json:"type"`
-			Currency     string `json:"currency"`
-			BalanceMinor int64  `json:"balance_minor"`
-			Archived     bool   `json:"archived"`
-		}
-	}
-	json.NewDecoder(resp.Body).Decode(&result)
-
-	if len(result.Accounts) == 0 {
-		b.sendMessage(chatID, "No accounts found.")
-		return
+		return "", err
 	}
 
 	var lines []string
-	for _, a := range result.Accounts {
+	for _, a := range accs {
 		if a.Archived {
 			continue
 		}
-		lines = append(lines, fmt.Sprintf("• %s (%s): %s %s", a.Name, a.Type, a.Currency, formatAmount(a.BalanceMinor)))
+		lines = append(lines, fmt.Sprintf("• %s (%s): %s",
+			escapeMarkdown(a.Name),
+			escapeMarkdown(a.Type),
+			escapeMarkdown(formatMoney(a.BalanceMinor, a.Currency, false))))
 	}
-	b.sendMarkdown(chatID, "🏦 *Accounts*\n"+strings.Join(lines, "\n"))
+	if len(lines) == 0 {
+		return "No active accounts found.", nil
+	}
+	return "🏦 *Accounts*\n" + strings.Join(lines, "\n"), nil
 }
 
-func (b *Bot) listBudgets(ctx context.Context, chatID int64) {
-	req, _ := http.NewRequestWithContext(ctx, "GET", b.baseURL+"/api/v1/budgets", nil)
-	req.Header.Set("X-Workspace-Id", b.workspaceID)
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Do(req)
+func (b *Bot) formatBudgets(ctx context.Context, wsID string, now time.Time) (string, error) {
+	budgetList, err := b.budgetsSvc.List(ctx, wsID)
 	if err != nil {
-		b.sendMessage(chatID, "❌ Failed to fetch budgets")
-		return
+		return "", err
 	}
-	defer resp.Body.Close()
-
-	var result struct {
-		Budgets []struct {
-			Name           string `json:"name"`
-			AmountMinor    int64  `json:"amount_minor"`
-			Period         string `json:"period"`
-			SpentMinor     int64
-			RemainingMinor int64
-		}
+	if len(budgetList) == 0 {
+		return "No budgets found.", nil
 	}
-	json.NewDecoder(resp.Body).Decode(&result)
 
-	if len(result.Budgets) == 0 {
-		b.sendMessage(chatID, "No budgets found.")
-		return
+	txList, err := b.txSvc.List(ctx, wsID, transactions.Filter{})
+	if err != nil {
+		return "", err
+	}
+	accs, _ := b.accountsSvc.List(ctx, wsID)
+	accCurrency := make(map[string]string, len(accs))
+	for _, a := range accs {
+		accCurrency[a.ID] = a.Currency
 	}
 
 	var lines []string
-	for _, bud := range result.Budgets {
-		pct := float64(bud.SpentMinor) / float64(bud.AmountMinor) * 100
-		lines = append(lines, fmt.Sprintf("• %s: %s / %s (%.0f%%)", bud.Name, formatAmount(bud.SpentMinor), formatAmount(bud.AmountMinor), pct))
+	for _, bud := range budgetList {
+		periods := budgets.PeriodsUpTo(bud, now)
+		if len(periods) == 0 {
+			continue
+		}
+		spent := budgets.SpentInPeriod(bud, periods[len(periods)-1], txList)
+		cur := b.defaultCurrency
+		if bud.AccountID != nil {
+			if c, ok := accCurrency[*bud.AccountID]; ok && c != "" {
+				cur = c
+			}
+		}
+		pct := float64(0)
+		if bud.AmountMinor > 0 {
+			pct = float64(spent) / float64(bud.AmountMinor) * 100
+		}
+		lines = append(lines, fmt.Sprintf("• %s (%s): %s / %s (%.0f%%)",
+			escapeMarkdown(bud.Name),
+			escapeMarkdown(bud.Period),
+			escapeMarkdown(formatMoney(spent, cur, false)),
+			escapeMarkdown(formatMoney(bud.AmountMinor, cur, false)),
+			pct))
 	}
-	b.sendMarkdown(chatID, "📊 *Budgets*\n"+strings.Join(lines, "\n"))
+	if len(lines) == 0 {
+		return "No active budgets found.", nil
+	}
+	return "📊 *Budgets*\n" + strings.Join(lines, "\n"), nil
+}
+
+func (b *Bot) formatRecent(ctx context.Context, wsID string) (string, error) {
+	txList, err := b.txSvc.List(ctx, wsID, transactions.Filter{
+		Sort:  "-occurred_at",
+		Limit: 5,
+	})
+	if err != nil {
+		return "", err
+	}
+	if len(txList) == 0 {
+		return "No transactions found.", nil
+	}
+
+	accs, _ := b.accountsSvc.List(ctx, wsID)
+	accName := make(map[string]string, len(accs))
+	accCurrency := make(map[string]string, len(accs))
+	for _, a := range accs {
+		accName[a.ID] = a.Name
+		accCurrency[a.ID] = a.Currency
+	}
+
+	var lines []string
+	for _, tx := range txList {
+		cur := accCurrency[tx.AccountID]
+		if cur == "" {
+			cur = b.defaultCurrency
+		}
+		name := accName[tx.AccountID]
+		if name == "" {
+			name = "Account"
+		}
+		desc := tx.Description
+		if desc == "" {
+			desc = "(no description)"
+		}
+		lines = append(lines, fmt.Sprintf("• %s | %s | %s (%s)",
+			escapeMarkdown(formatShortDate(tx.OccurredAt)),
+			escapeMarkdown(formatMoney(tx.AmountMinor, cur, true)),
+			escapeMarkdown(desc),
+			escapeMarkdown(name)))
+	}
+	return "🧾 *Recent Transactions*\n" + strings.Join(lines, "\n"), nil
 }
 
 func (b *Bot) sendMessage(chatID int64, text string) {
+	if b.api == nil {
+		return
+	}
 	msg := tgbotapi.NewMessage(chatID, text)
-	b.api.Send(msg)
+	if _, err := b.api.Send(msg); err != nil {
+		slog.Warn("Failed to send Telegram message", "error", err)
+	}
 }
 
 func (b *Bot) sendMarkdown(chatID int64, text string) {
+	if b.api == nil {
+		return
+	}
 	msg := tgbotapi.NewMessage(chatID, text)
 	msg.ParseMode = "Markdown"
-	b.api.Send(msg)
+	if _, err := b.api.Send(msg); err != nil {
+		slog.Warn("Failed to send Telegram markdown message", "error", err)
+	}
 }
 
 func (b *Bot) sendMarkdownWithKeyboard(chatID int64, text string, keyboard tgbotapi.InlineKeyboardMarkup) {
+	if b.api == nil {
+		return
+	}
 	msg := tgbotapi.NewMessage(chatID, text)
 	msg.ParseMode = "Markdown"
 	msg.ReplyMarkup = keyboard
-	b.api.Send(msg)
+	if _, err := b.api.Send(msg); err != nil {
+		slog.Warn("Failed to send Telegram keyboard message", "error", err)
+	}
 }
 
 func (b *Bot) editMessage(chatID int64, messageID int, text string) {
+	if b.api == nil {
+		return
+	}
 	msg := tgbotapi.NewEditMessageText(chatID, messageID, text)
 	msg.ParseMode = "Markdown"
-	b.api.Send(msg)
+	if _, err := b.api.Send(msg); err != nil {
+		slog.Warn("Failed to edit Telegram message", "error", err)
+	}
 }
 
 func (b *Bot) answerCallback(callbackID, text string) {
+	if b.api == nil {
+		return
+	}
 	cb := tgbotapi.NewCallback(callbackID, text)
-	b.api.Request(cb)
+	if _, err := b.api.Request(cb); err != nil {
+		slog.Warn("Failed to answer Telegram callback", "error", err)
+	}
 }
 
-func formatAmount(minor int64) string {
-	major := float64(minor) / 100
-	if minor >= 0 {
-		return fmt.Sprintf("+%.2f", major)
+var markdownReplacer = strings.NewReplacer(
+	"_", `\_`,
+	"*", `\*`,
+	"`", "\\`",
+	"[", `\[`,
+)
+
+func escapeMarkdown(s string) string {
+	return markdownReplacer.Replace(s)
+}
+
+func formatShortDate(occurredAt string) string {
+	if t, err := time.Parse(time.RFC3339, occurredAt); err == nil {
+		return t.Format("2006-01-02")
 	}
-	return fmt.Sprintf("%.2f", major)
+	if len(occurredAt) >= 10 {
+		return occurredAt[:10]
+	}
+	return occurredAt
 }
 
 func truncate(s string, max int) string {
@@ -641,16 +1067,20 @@ func truncate(s string, max int) string {
 	return s[:max] + "..."
 }
 
-var userDrafts = make(map[int64]*ai.TransactionDraft)
-
-func (b *Bot) storeDraft(userID int64, draft *ai.TransactionDraft) {
-	userDrafts[userID] = draft
+func (b *Bot) storeDraft(userID int64, draft *pendingDraft) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.drafts[userID] = draft
 }
 
-func (b *Bot) getDraft(userID int64) *ai.TransactionDraft {
-	return userDrafts[userID]
+func (b *Bot) getDraft(userID int64) *pendingDraft {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.drafts[userID]
 }
 
 func (b *Bot) clearDraft(userID int64) {
-	delete(userDrafts, userID)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.drafts, userID)
 }

@@ -91,6 +91,7 @@ var (
 var validSources = map[string]bool{
 	"manual":   true,
 	"whatsapp": true,
+	"telegram": true,
 	"mcp":      true,
 	"receipt":  true,
 	"import":   true,
@@ -364,7 +365,7 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (Transaction, erro
 		in.Source = "manual"
 	}
 	if !validSources[in.Source] {
-		return Transaction{}, fmt.Errorf("source must be one of manual, whatsapp, mcp, receipt, import")
+		return Transaction{}, fmt.Errorf("source must be one of manual, whatsapp, telegram, mcp, receipt, import")
 	}
 	id := uuid.NewString()
 	now := nowUTC()
@@ -425,7 +426,7 @@ func (s *Service) Update(ctx context.Context, workspaceID, id string, in UpdateI
 	}
 	if in.Source != nil {
 		if !validSources[*in.Source] {
-			return Transaction{}, fmt.Errorf("source must be one of manual, whatsapp, mcp, receipt, import")
+			return Transaction{}, fmt.Errorf("source must be one of manual, whatsapp, telegram, mcp, receipt, import")
 		}
 		t.Source = *in.Source
 	}
