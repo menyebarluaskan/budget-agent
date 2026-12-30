@@ -39,11 +39,34 @@ journalctl --user -u budget-agent.service -f
 
 ## Backup
 
+Run a manual backup (keeps the 14 newest snapshots by default):
+
 ```sh
-budget-agent backup --dest ~/.local/share/budget-agent/data/backups
+podman exec systemd-budget-agent /budget-agent backup --dest /data/backups --keep 14
 ```
 
-Uses SQLite `VACUUM INTO`. Restore: stop the service, copy the backup file over `budget.db` (with WAL cleared), restart.
+Enable the nightly systemd user timer:
+
+```sh
+mkdir -p ~/.config/systemd/user
+ln -sf "$PWD/deploy/systemd/budget-agent-backup.service" ~/.config/systemd/user/
+ln -sf "$PWD/deploy/systemd/budget-agent-backup.timer" ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now budget-agent-backup.timer
+systemctl --user start budget-agent-backup.service
+systemctl --user list-timers budget-agent-backup.timer
+```
+
+Uses SQLite `VACUUM INTO`.
+
+Restore safely:
+
+```sh
+systemctl --user stop budget-agent.service
+podman unshare rm -f ~/.local/share/budget-agent/data/budget.db-wal ~/.local/share/budget-agent/data/budget.db-shm
+podman unshare cp ~/.local/share/budget-agent/data/backups/budget-YYYYMMDDTHHMMSSZ.db ~/.local/share/budget-agent/data/budget.db
+systemctl --user start budget-agent.service
+```
 
 ## Upgrade
 

@@ -1,0 +1,8 @@
+[Unit]
+Description=Budget Agent SQLite backup
+After=budget-agent.service
+Requires=budget-agent.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/podman exec systemd-budget-agent /budget-agent backup --dest /data/backups --keep 14

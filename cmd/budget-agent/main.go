@@ -14,6 +14,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
+	"strings"
 	"syscall"
 	"time"
 	_ "time/tzdata"
@@ -48,6 +50,7 @@ func main() {
 func runBackup(args []string) int {
 	fs := flag.NewFlagSet("backup", flag.ContinueOnError)
 	dest := fs.String("dest", "", "destination directory for the backup")
+	keep := fs.Int("keep", 14, "number of most recent backups to keep (0 disables pruning)")
 	if err := fs.Parse(args); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
@@ -56,31 +59,69 @@ func runBackup(args []string) int {
 		fmt.Fprintln(os.Stderr, "--dest is required")
 		return 2
 	}
+	if *keep < 0 {
+		fmt.Fprintln(os.Stderr, "--keep must be >= 0")
+		return 2
+	}
 	dbPath := os.Getenv("DATABASE_PATH")
 	if dbPath == "" {
 		fmt.Fprintln(os.Stderr, "DATABASE_PATH is required")
 		return 2
 	}
-	if err := os.MkdirAll(*dest, 0755); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	stamp := time.Now().UTC().Format("20060102T150405Z")
-	out := filepath.Join(*dest, "budget-"+stamp+".db")
-	db, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	defer db.Close()
-	// VACUUM INTO
-	_, err = db.Exec("VACUUM INTO '" + out + "'")
+	out, pruned, err := backupDatabase(dbPath, *dest, *keep, time.Now().UTC())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	fmt.Println("backup written to", out)
+	if pruned > 0 {
+		fmt.Printf("pruned %d old backups\n", pruned)
+	}
 	return 0
+}
+
+func backupDatabase(dbPath, dest string, keep int, now time.Time) (string, int, error) {
+	if err := os.MkdirAll(dest, 0755); err != nil {
+		return "", 0, err
+	}
+	stamp := now.UTC().Format("20060102T150405Z")
+	out := filepath.Join(dest, "budget-"+stamp+".db")
+	database, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return "", 0, err
+	}
+	defer database.Close()
+	if _, err := database.Exec("VACUUM INTO ?", out); err != nil {
+		return "", 0, err
+	}
+
+	pruned := 0
+	if keep > 0 {
+		entries, err := os.ReadDir(dest)
+		if err != nil {
+			return out, 0, err
+		}
+		var backups []string
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			if strings.HasPrefix(name, "budget-") && strings.HasSuffix(name, ".db") {
+				backups = append(backups, name)
+			}
+		}
+		sort.Strings(backups)
+		if len(backups) > keep {
+			for _, name := range backups[:len(backups)-keep] {
+				if err := os.Remove(filepath.Join(dest, name)); err != nil {
+					return out, pruned, err
+				}
+				pruned++
+			}
+		}
+	}
+	return out, pruned, nil
 }
 
 func runHealthcheck() int {
