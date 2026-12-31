@@ -199,6 +199,8 @@ type Options struct {
 	ReceiptsDir          string
 	AIEnabled            bool
 	AIProvider           any
+	AIFallbackConfig     *ai.OpenAIConfig
+	AISettings           *ai.SettingsService
 	AdminTailscaleLogins []string
 }
 
@@ -246,8 +248,19 @@ func New(opts Options) http.Handler {
 		registerAnalyticsRoutes(mux, analytics.NewService(opts.DB, opts.DefaultCurrency))
 		registerDashboardRoutes(mux, dashboard.NewService(opts.DB, opts.DefaultCurrency))
 		mux.Handle("/mcp", mcp.NewHandler(mcp.Deps{DB: opts.DB, DefaultCurrency: opts.DefaultCurrency}))
-		registerAIRoutes(mux, opts)
-		registerReceiptRoutes(mux, opts)
+		aiSvc := opts.AISettings
+		if aiSvc == nil {
+			var fallbackProv ai.Provider
+			if opts.AIEnabled {
+				if p, ok := opts.AIProvider.(ai.Provider); ok && p != nil {
+					fallbackProv = p
+				}
+			}
+			aiSvc = ai.NewSettingsService(opts.DB, opts.TokenPepper, opts.AIFallbackConfig, fallbackProv)
+		}
+		registerAISettingsRoutes(mux, aiSvc, wsvc, opts)
+		registerAIRoutes(mux, aiSvc, opts)
+		registerReceiptRoutes(mux, aiSvc, opts)
 	}
 	authed := AuthMiddleware(opts.DB, mux, opts.AuthMode, opts.TokenPepper)
 	// Serve embedded web UI with SPA fallback for client-side routes, without
@@ -1395,15 +1408,127 @@ func mustMarshalJSON(v any) string {
 	return string(b)
 }
 
-func registerAIRoutes(mux *http.ServeMux, opts Options) {
-	mux.HandleFunc("POST /api/v1/ai/parse-transaction", func(w http.ResponseWriter, r *http.Request) {
-		if !opts.AIEnabled {
-			writeError(w, http.StatusServiceUnavailable, "ai not enabled")
+func registerAISettingsRoutes(mux *http.ServeMux, aiSvc *ai.SettingsService, wsvc *workspaces.Service, opts Options) {
+	canManage := func(w http.ResponseWriter, r *http.Request) bool {
+		uid := userID(r)
+		if strings.HasPrefix(uid, "token:") {
+			writeError(w, http.StatusForbidden, "bearer tokens cannot manage AI settings")
+			return false
+		}
+		if isAdmin(r, opts) {
+			return true
+		}
+		isOwner, err := wsvc.IsOwner(r.Context(), uid, workspaceID(r))
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return false
+		}
+		if !isOwner {
+			writeError(w, http.StatusForbidden, "workspace owner or admin access required")
+			return false
+		}
+		return true
+	}
+
+	mux.HandleFunc("GET /api/v1/settings/ai", func(w http.ResponseWriter, r *http.Request) {
+		settings, err := aiSvc.Get(r.Context(), workspaceID(r))
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		provider, ok := opts.AIProvider.(ai.Provider)
-		if !ok || provider == nil {
-			writeError(w, http.StatusServiceUnavailable, "ai not configured")
+		writeJSON(w, http.StatusOK, settings)
+	})
+
+	mux.HandleFunc("PUT /api/v1/settings/ai", func(w http.ResponseWriter, r *http.Request) {
+		if !canManage(w, r) {
+			return
+		}
+		var body ai.UpdateSettingsInput
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+		ws := workspaceID(r)
+		settings, err := aiSvc.Update(r.Context(), ws, body)
+		if err != nil {
+			if errors.Is(err, ai.ErrInvalidConfig) {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		_ = audit.Log(r.Context(), opts.DB, audit.Entry{
+			WorkspaceID: ws,
+			Actor:       userID(r),
+			Action:      "ai_settings.updated",
+			EntityType:  "workspace_ai_settings",
+			EntityID:    ws,
+			Metadata: map[string]any{
+				"enabled":      settings.Enabled,
+				"base_url":     settings.BaseURL,
+				"model":        settings.Model,
+				"vision_model": settings.VisionModel,
+				"has_api_key":  settings.HasAPIKey,
+			},
+		})
+		writeJSON(w, http.StatusOK, settings)
+	})
+
+	mux.HandleFunc("DELETE /api/v1/settings/ai", func(w http.ResponseWriter, r *http.Request) {
+		if !canManage(w, r) {
+			return
+		}
+		ws := workspaceID(r)
+		settings, err := aiSvc.Reset(r.Context(), ws)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		_ = audit.Log(r.Context(), opts.DB, audit.Entry{
+			WorkspaceID: ws,
+			Actor:       userID(r),
+			Action:      "ai_settings.reset",
+			EntityType:  "workspace_ai_settings",
+			EntityID:    ws,
+		})
+		writeJSON(w, http.StatusOK, settings)
+	})
+
+	mux.HandleFunc("POST /api/v1/settings/ai/test", func(w http.ResponseWriter, r *http.Request) {
+		if !canManage(w, r) {
+			return
+		}
+		var body ai.TestConnectionInput
+		if r.Body != nil {
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+				writeError(w, http.StatusBadRequest, "invalid json")
+				return
+			}
+		}
+		res, err := aiSvc.TestConnection(r.Context(), workspaceID(r), body)
+		if err != nil {
+			if errors.Is(err, ai.ErrInvalidConfig) {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+}
+
+func registerAIRoutes(mux *http.ServeMux, aiSvc *ai.SettingsService, opts Options) {
+	mux.HandleFunc("POST /api/v1/ai/parse-transaction", func(w http.ResponseWriter, r *http.Request) {
+		ws := workspaceID(r)
+		provider, enabled, err := aiSvc.Resolve(r.Context(), ws)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if !enabled || provider == nil {
+			writeError(w, http.StatusServiceUnavailable, "ai not enabled")
 			return
 		}
 		var body struct {
@@ -1413,7 +1538,6 @@ func registerAIRoutes(mux *http.ServeMux, opts Options) {
 			writeError(w, http.StatusBadRequest, "text required")
 			return
 		}
-		ws := workspaceID(r)
 		asvc := accounts.NewService(opts.DB)
 		tsvc := tags.NewService(opts.DB)
 		accs, _ := asvc.List(r.Context(), ws)
@@ -1509,7 +1633,7 @@ func registerAIRoutes(mux *http.ServeMux, opts Options) {
 	})
 }
 
-func registerReceiptRoutes(mux *http.ServeMux, opts Options) {
+func registerReceiptRoutes(mux *http.ServeMux, aiSvc *ai.SettingsService, opts Options) {
 	mux.HandleFunc("POST /api/v1/receipts", func(w http.ResponseWriter, r *http.Request) {
 		ws := workspaceID(r)
 		r.Body = http.MaxBytesReader(w, r.Body, 10*1024*1024)
@@ -1559,15 +1683,15 @@ func registerReceiptRoutes(mux *http.ServeMux, opts Options) {
 		if ocr.Available() && storedPath != "" {
 			rawText = ocr.ExtractText(storedPath)
 		}
-		// Determine initial status: if AI is enabled and image supports vision, mark as pending_ai
-		// Otherwise, if we have tesseract text, mark as done; else pending (no OCR available)
+		// Determine initial status: if AI is enabled for this workspace and image
+		// supports vision, mark as pending_ai (even without Tesseract OCR text so
+		// vision AI works in distroless production images).
 		status := "pending"
-		if rawText != "" {
-			if opts.AIEnabled && (mime == "image/jpeg" || mime == "image/png" || mime == "image/webp") {
-				status = "pending_ai"
-			} else {
-				status = "done"
-			}
+		_, aiEnabled, _ := aiSvc.Resolve(r.Context(), ws)
+		if aiEnabled && (mime == "image/jpeg" || mime == "image/png" || mime == "image/webp") {
+			status = "pending_ai"
+		} else if rawText != "" {
+			status = "done"
 		}
 		_, _ = opts.DB.ExecContext(r.Context(), `
 			UPDATE receipts SET ocr_status=?, ocr_text=?, ocr_json=? WHERE id=?`,
@@ -1595,13 +1719,13 @@ func registerReceiptRoutes(mux *http.ServeMux, opts Options) {
 			return
 		}
 
-		if !opts.AIEnabled {
-			writeError(w, http.StatusBadRequest, "AI not enabled")
+		provider, enabled, err := aiSvc.Resolve(r.Context(), ws)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		provider, ok := opts.AIProvider.(ai.Provider)
-		if !ok || provider == nil {
-			writeError(w, http.StatusBadRequest, "AI provider not configured")
+		if !enabled || provider == nil {
+			writeError(w, http.StatusBadRequest, "AI not enabled")
 			return
 		}
 

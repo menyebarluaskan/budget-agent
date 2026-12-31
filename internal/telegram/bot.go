@@ -43,6 +43,7 @@ type Bot struct {
 	allowedIDs          map[int64]bool
 	aiEnabled           bool
 	aiProvider          ai.Provider
+	aiSettings          *ai.SettingsService
 	db                  *sql.DB
 	accountsSvc         *accounts.Service
 	tagsSvc             *tags.Service
@@ -86,11 +87,27 @@ func newBotWithDB(cfg config.Config, aiProvider ai.Provider, db *sql.DB, api *tg
 		defaultCurrency = "IDR"
 	}
 
+	var fallback *ai.OpenAIConfig
+	if cfg.AIEnabled && cfg.AIBaseURL != "" && cfg.AIModel != "" {
+		fallback = &ai.OpenAIConfig{
+			BaseURL:     cfg.AIBaseURL,
+			APIKey:      cfg.AIAPIKey,
+			Model:       cfg.AIModel,
+			VisionModel: cfg.AIVisionModel,
+			Timeout:     cfg.AITimeout,
+		}
+	}
+	var aiSettings *ai.SettingsService
+	if db != nil {
+		aiSettings = ai.NewSettingsService(db, cfg.TokenPepper, fallback, aiProvider)
+	}
+
 	return &Bot{
 		api:                 api,
 		allowedIDs:          allowed,
 		aiEnabled:           cfg.AIEnabled,
 		aiProvider:          aiProvider,
+		aiSettings:          aiSettings,
 		db:                  db,
 		accountsSvc:         accounts.NewService(db),
 		tagsSvc:             tags.NewService(db),
@@ -240,6 +257,16 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgbotapi.Message) {
 	}
 }
 
+func (b *Bot) resolveAI(ctx context.Context, workspaceID string) (ai.Provider, bool, error) {
+	if b.aiSettings != nil {
+		return b.aiSettings.Resolve(ctx, workspaceID)
+	}
+	if b.aiEnabled && b.aiProvider != nil {
+		return b.aiProvider, true, nil
+	}
+	return nil, false, nil
+}
+
 func (b *Bot) handleText(ctx context.Context, msg *tgbotapi.Message) {
 	text := strings.TrimSpace(msg.Text)
 	if text == "" {
@@ -271,10 +298,14 @@ func (b *Bot) handleText(ctx context.Context, msg *tgbotapi.Message) {
 		}
 	}
 
-	// Natural language parsing when AI is enabled, otherwise deterministic manual parser.
-	if b.aiEnabled && b.aiProvider != nil {
-		b.parseAndConfirmTransaction(ctx, msg, text)
-		return
+	// Natural language parsing when AI is enabled for the user's active workspace,
+	// otherwise deterministic manual parser.
+	wsID, wsName, err := b.resolveWorkspaceForUser(ctx, msg.From.ID)
+	if err == nil {
+		if provider, aiEnabled, aerr := b.resolveAI(ctx, wsID); aerr == nil && aiEnabled && provider != nil {
+			b.parseAndConfirmTransaction(ctx, msg, text, wsID, wsName, provider)
+			return
+		}
 	}
 	b.parseManualAndConfirm(ctx, msg, text)
 }
@@ -477,13 +508,7 @@ func (b *Bot) parseManualAndConfirm(ctx context.Context, msg *tgbotapi.Message, 
 	b.sendConfirmation(msg.Chat.ID, msg.From.ID, wsID, wsName, displayCurrency, draft)
 }
 
-func (b *Bot) parseAndConfirmTransaction(ctx context.Context, msg *tgbotapi.Message, text string) {
-	wsID, wsName, err := b.resolveWorkspaceForUser(ctx, msg.From.ID)
-	if err != nil {
-		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to resolve workspace: %v", err))
-		return
-	}
-
+func (b *Bot) parseAndConfirmTransaction(ctx context.Context, msg *tgbotapi.Message, text, wsID, wsName string, provider ai.Provider) {
 	accs, err := b.accountsSvc.List(ctx, wsID)
 	if err != nil {
 		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to load accounts: %v", err))
@@ -502,7 +527,7 @@ func (b *Bot) parseAndConfirmTransaction(ctx context.Context, msg *tgbotapi.Mess
 		tagNames[i] = t.Name
 	}
 
-	draft, err := b.aiProvider.ParseTransaction(ctx, ai.ParseInput{
+	draft, err := provider.ParseTransaction(ctx, ai.ParseInput{
 		Text:     text,
 		Accounts: accountNames,
 		TagNames: tagNames,
@@ -595,14 +620,20 @@ func (b *Bot) handleAIReceiptCommand(ctx context.Context, msg *tgbotapi.Message,
 		b.sendMessage(msg.Chat.ID, "Usage: /ai <receipt_id>")
 		return
 	}
-	if !b.aiEnabled || b.aiProvider == nil {
-		b.sendMessage(msg.Chat.ID, "🤖 AI processing is disabled (AI_ENABLED=false). You can still log transactions manually with /add or by sending text like: coffee 15k")
-		return
-	}
 
 	wsID, wsName, err := b.resolveWorkspaceForUser(ctx, msg.From.ID)
 	if err != nil {
 		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to resolve workspace: %v", err))
+		return
+	}
+
+	provider, aiEnabled, err := b.resolveAI(ctx, wsID)
+	if err != nil {
+		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to load AI settings: %v", err))
+		return
+	}
+	if !aiEnabled || provider == nil {
+		b.sendMessage(msg.Chat.ID, "🤖 AI processing is disabled for this workspace. Configure a provider in Settings → AI Assistant, or log transactions manually with /add or text like: coffee 15k")
 		return
 	}
 
@@ -623,9 +654,9 @@ func (b *Bot) handleAIReceiptCommand(ctx context.Context, msg *tgbotapi.Message,
 			b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to read receipt file: %v", rerr))
 			return
 		}
-		receiptDraft, derr = b.aiProvider.ExtractReceipt(ctx, data, mime)
+		receiptDraft, derr = provider.ExtractReceipt(ctx, data, mime)
 	} else if ocrText != "" {
-		receiptDraft, derr = b.aiProvider.ParseReceiptText(ctx, ocrText)
+		receiptDraft, derr = provider.ParseReceiptText(ctx, ocrText)
 	} else {
 		b.sendMessage(msg.Chat.ID, "❌ No image or OCR text available for AI processing.")
 		return
@@ -821,12 +852,11 @@ func (b *Bot) storeReceipt(ctx context.Context, wsID string, data []byte, mime s
 	}
 
 	status := "pending"
-	if rawText != "" {
-		if b.aiEnabled && (mime == "image/jpeg" || mime == "image/png" || mime == "image/webp") {
-			status = "pending_ai"
-		} else {
-			status = "done"
-		}
+	_, aiEnabled, _ := b.resolveAI(ctx, wsID)
+	if aiEnabled && (mime == "image/jpeg" || mime == "image/png" || mime == "image/webp") {
+		status = "pending_ai"
+	} else if rawText != "" {
+		status = "done"
 	}
 	_, _ = b.db.ExecContext(ctx, `UPDATE receipts SET ocr_status=?, ocr_text=?, ocr_json=? WHERE id=?`, status, rawText, "", id)
 	_ = audit.Log(ctx, b.db, audit.Entry{

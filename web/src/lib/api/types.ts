@@ -339,3 +339,43 @@ export interface TelegramLinkInput {
 	active_workspace_id?: string;
 	label?: string;
 }
+
+export type AISettingsSource = 'workspace' | 'server' | 'none';
+
+export interface WorkspaceAISettings {
+	workspace_id: string;
+	source: AISettingsSource;
+	enabled: boolean;
+	base_url: string;
+	has_api_key: boolean;
+	model: string;
+	vision_model: string;
+	timeout_seconds: number;
+	server_fallback: boolean;
+	updated_at?: string;
+}
+
+export interface UpdateWorkspaceAISettingsInput {
+	enabled: boolean;
+	base_url: string;
+	api_key?: string;
+	clear_api_key?: boolean;
+	model: string;
+	vision_model?: string;
+	timeout_seconds?: number;
+}
+
+export interface TestAIConnectionInput {
+	base_url?: string;
+	api_key?: string;
+	clear_api_key?: boolean;
+	model?: string;
+	timeout_seconds?: number;
+}
+
+export interface TestAIConnectionResult {
+	ok: boolean;
+	latency_ms: number;
+	model: string;
+	message: string;
+}

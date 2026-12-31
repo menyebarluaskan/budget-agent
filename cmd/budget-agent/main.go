@@ -162,6 +162,17 @@ func run() error {
 	}
 
 	aiProvider, aiEnabled := ai.NewFromConfig(cfg.AIEnabled, cfg.AIBaseURL, cfg.AIAPIKey, cfg.AIModel, cfg.AIVisionModel, cfg.AITimeout)
+	var fallbackAI *ai.OpenAIConfig
+	if aiEnabled && cfg.AIBaseURL != "" && cfg.AIModel != "" {
+		fallbackAI = &ai.OpenAIConfig{
+			BaseURL:     cfg.AIBaseURL,
+			APIKey:      cfg.AIAPIKey,
+			Model:       cfg.AIModel,
+			VisionModel: cfg.AIVisionModel,
+			Timeout:     cfg.AITimeout,
+		}
+	}
+	aiSettingsSvc := ai.NewSettingsService(database, cfg.TokenPepper, fallbackAI, aiProvider)
 
 	ready := func(ctx context.Context) error { return database.PingContext(ctx) }
 	server := &http.Server{
@@ -176,11 +187,13 @@ func run() error {
 			ReceiptsDir:          cfg.ReceiptsDir,
 			AIEnabled:            aiEnabled,
 			AIProvider:           aiProvider,
+			AIFallbackConfig:     fallbackAI,
+			AISettings:           aiSettingsSvc,
 			AdminTailscaleLogins: cfg.AdminTailscaleLogins,
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      30 * time.Second,
+		WriteTimeout:      130 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 

@@ -229,6 +229,14 @@ it has **at least one** of the budget's tags (OR semantics).
 for DB-managed bot allowlisting and per-user `/workspace` switching. Admin
 endpoints (`/api/v1/admin/*`) are gated by `ADMIN_TAILSCALE_LOGINS`.
 
+**`workspace_ai_settings`** — `workspace_id`, `enabled`, `base_url`,
+`api_key_enc`, `model`, `vision_model`, `timeout_seconds`, `updated_at`.
+Stores per-workspace OpenAI-compatible AI configuration overriding optional
+server-env defaults (`AI_*`). API keys are encrypted at rest with AES-256-GCM
+using a key derived from `TOKEN_PEPPER` via HMAC-SHA256
+(`budget-agent:workspace-ai-key:v1`) with `workspace_id` as AAD. Plaintext and
+encrypted keys are never returned by the API.
+
 **`schema_migrations`** — managed by goose.
 
 ### 5.2 Amount and account semantics
@@ -381,9 +389,14 @@ type Provider interface {
 - First implementation: OpenAI-compatible `/v1/chat/completions` endpoint with
   structured JSON output. This also covers local models.
 - Optional Anthropic adapter later; no provider is hard-coded into handlers.
-- Configuration: base URL, API key, text model, vision model, timeout, and a
-  feature flag. Without configuration, AI endpoints return `503` and the rest of
-  the app works normally.
+- Configuration: per-workspace OpenAI-compatible settings via
+  `GET/PUT/DELETE /api/v1/settings/ai` and `POST /api/v1/settings/ai/test`
+  (owner or admin only; bearer tokens forbidden), with fallback to server-env
+  `AI_*` defaults when no workspace row exists. Stored API keys are encrypted
+  at rest with AES-256-GCM derived from `TOKEN_PEPPER` and never forwarded to
+  a different `base_url` during connection tests. An explicit disabled
+  workspace row overrides server fallback. Without configuration, AI endpoints
+  return `503` and the rest of the app works normally.
 - Prompts and schemas are versioned and tested with fixtures. Output is validated
   before it becomes a draft.
 - **No auto-write.** All AI and MCP writes produce a `drafts` row. A human

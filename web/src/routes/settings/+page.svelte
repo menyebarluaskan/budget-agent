@@ -8,6 +8,7 @@
 		createWorkspaceInvite,
 		deleteTelegramLink,
 		deleteWorkspace,
+		getAISettings,
 		getMe,
 		listAdminWorkspaces,
 		listTelegramLinks,
@@ -16,7 +17,10 @@
 		redeemWorkspaceInvite,
 		removeWorkspaceMember,
 		renameWorkspace,
+		resetAISettings,
 		revokeToken,
+		testAIConnection,
+		updateAISettings,
 		upsertTelegramLink
 	} from '$lib/api/client';
 	import type {
@@ -25,7 +29,9 @@
 		ApiToken,
 		CurrentUser,
 		TelegramLink,
+		TestAIConnectionResult,
 		TokenScope,
+		WorkspaceAISettings,
 		WorkspaceInvite,
 		WorkspaceMember
 	} from '$lib/api/types';
@@ -48,6 +54,53 @@
 		workspaces.find((w) => w.id === activeId) ?? workspaces[0] ?? null
 	);
 	const isOwner = $derived(activeWorkspace?.role === 'owner');
+	const canEditAI = $derived(isOwner || Boolean(me?.is_admin));
+
+	// AI settings state
+	const aiPresets = [
+		{
+			label: 'OpenAI',
+			baseUrl: 'https://api.openai.com/v1',
+			model: 'gpt-4o-mini',
+			visionModel: 'gpt-4o-mini',
+			local: false
+		},
+		{
+			label: 'OpenRouter',
+			baseUrl: 'https://openrouter.ai/api/v1',
+			model: 'openai/gpt-4o-mini',
+			visionModel: 'openai/gpt-4o-mini',
+			local: false
+		},
+		{
+			label: 'Ollama (local)',
+			baseUrl: 'http://127.0.0.1:11434/v1',
+			model: 'qwen2.5:7b',
+			visionModel: '',
+			local: true
+		},
+		{
+			label: 'LM Studio (local)',
+			baseUrl: 'http://127.0.0.1:1234/v1',
+			model: 'local-model',
+			visionModel: '',
+			local: true
+		}
+	];
+	let aiSettings = $state<WorkspaceAISettings | null>(null);
+	let aiLoading = $state(true);
+	let aiEnabledInput = $state(false);
+	let aiBaseUrlInput = $state('');
+	let aiApiKeyInput = $state('');
+	let aiClearApiKey = $state(false);
+	let aiModelInput = $state('');
+	let aiVisionModelInput = $state('');
+	let aiTimeoutInput = $state(30);
+	let aiBusy = $state(false);
+	let aiTesting = $state(false);
+	let aiError = $state<string | null>(null);
+	let aiNotice = $state<string | null>(null);
+	let aiTestResult = $state<TestAIConnectionResult | null>(null);
 
 	// Workspace management state
 	let renameInput = $state('');
@@ -118,6 +171,112 @@
 		}
 	}
 
+	function applyAISettingsToForm(settings: WorkspaceAISettings) {
+		aiSettings = settings;
+		aiEnabledInput = settings.enabled;
+		aiBaseUrlInput = settings.base_url;
+		aiModelInput = settings.model;
+		aiVisionModelInput = settings.vision_model;
+		aiTimeoutInput = settings.timeout_seconds || 30;
+		aiApiKeyInput = '';
+		aiClearApiKey = false;
+	}
+
+	async function loadAISettings() {
+		aiLoading = true;
+		aiError = null;
+		try {
+			applyAISettingsToForm(await getAISettings());
+		} catch (cause) {
+			aiError = cause instanceof Error ? cause.message : 'AI settings could not be loaded.';
+		} finally {
+			aiLoading = false;
+		}
+	}
+
+	function applyAIPreset(preset: (typeof aiPresets)[number]) {
+		aiEnabledInput = true;
+		aiBaseUrlInput = preset.baseUrl;
+		aiModelInput = preset.model;
+		aiVisionModelInput = preset.visionModel;
+		if (preset.local) {
+			aiApiKeyInput = '';
+			aiClearApiKey = Boolean(aiSettings?.has_api_key);
+		} else {
+			aiClearApiKey = false;
+		}
+		aiTestResult = null;
+		aiNotice = null;
+		aiError = null;
+	}
+
+	async function handleSaveAISettings(event: SubmitEvent) {
+		event.preventDefault();
+		aiBusy = true;
+		aiError = null;
+		aiNotice = null;
+		aiTestResult = null;
+		try {
+			const updated = await updateAISettings({
+				enabled: aiEnabledInput,
+				base_url: aiBaseUrlInput.trim(),
+				api_key: aiClearApiKey ? undefined : aiApiKeyInput.trim() || undefined,
+				clear_api_key: aiClearApiKey || undefined,
+				model: aiModelInput.trim(),
+				vision_model: aiVisionModelInput.trim(),
+				timeout_seconds: Number(aiTimeoutInput) || 30
+			});
+			applyAISettingsToForm(updated);
+			aiNotice = 'AI settings saved.';
+		} catch (cause) {
+			aiError = cause instanceof Error ? cause.message : 'Could not save AI settings.';
+		} finally {
+			aiBusy = false;
+		}
+	}
+
+	async function handleTestAIConnection() {
+		aiTesting = true;
+		aiError = null;
+		aiNotice = null;
+		aiTestResult = null;
+		try {
+			aiTestResult = await testAIConnection({
+				base_url: aiBaseUrlInput.trim() || undefined,
+				api_key: aiClearApiKey ? undefined : aiApiKeyInput.trim() || undefined,
+				clear_api_key: aiClearApiKey || undefined,
+				model: aiModelInput.trim() || undefined,
+				timeout_seconds: Number(aiTimeoutInput) || 30
+			});
+		} catch (cause) {
+			aiError = cause instanceof Error ? cause.message : 'Connection test failed.';
+		} finally {
+			aiTesting = false;
+		}
+	}
+
+	async function handleResetAISettings() {
+		if (!activeWorkspace) return;
+		if (
+			!window.confirm(
+				`Reset AI settings for "${activeWorkspace.name}" to the server default? Any workspace-specific API key will be deleted.`
+			)
+		)
+			return;
+		aiBusy = true;
+		aiError = null;
+		aiNotice = null;
+		aiTestResult = null;
+		try {
+			applyAISettingsToForm(await resetAISettings());
+			aiNotice = 'AI settings reset to server default.';
+		} catch (cause) {
+			aiError = cause instanceof Error ? cause.message : 'Could not reset AI settings.';
+		} finally {
+			aiBusy = false;
+		}
+	}
+
 	async function init() {
 		await loadWorkspaces();
 		try {
@@ -129,7 +288,7 @@
 			renameInput = activeWorkspace.name;
 			await loadMembers(activeWorkspace.id);
 		}
-		await Promise.all([loadTokens(), loadAdmin()]);
+		await Promise.all([loadTokens(), loadAISettings(), loadAdmin()]);
 	}
 
 	async function handleRename(event: SubmitEvent) {
@@ -412,7 +571,7 @@
 
 <PageHeader
 	title="Settings"
-	description="Manage workspaces, sharing, Telegram user mappings, and API tokens."
+	description="Manage workspaces, sharing, AI assistant settings, Telegram user mappings, and API tokens."
 />
 
 <!-- Workspaces & Sharing -->
@@ -597,6 +756,238 @@
 			</button>
 		</div>
 	</form>
+</section>
+
+<!-- AI Assistant -->
+<section
+	class="mt-6 rounded-card border border-line bg-surface p-4 shadow-card sm:p-5"
+	aria-labelledby="ai-settings-heading"
+>
+	<div class="flex flex-wrap items-center justify-between gap-2">
+		<div>
+			<div class="flex flex-wrap items-center gap-2">
+				<h2 id="ai-settings-heading" class="text-base font-semibold tracking-tight">
+					AI Assistant
+				</h2>
+				{#if aiSettings}
+					{#if aiSettings.source === 'workspace'}
+						<span
+							class="rounded-full bg-accent/15 px-2 py-0.5 text-[0.65rem] font-semibold tracking-wide text-accent uppercase"
+						>
+							Workspace
+						</span>
+					{:else if aiSettings.source === 'server'}
+						<span
+							class="rounded-full bg-positive/10 px-2 py-0.5 text-[0.65rem] font-semibold tracking-wide text-positive uppercase"
+						>
+							Server default
+						</span>
+					{:else}
+						<span
+							class="rounded-full bg-surface-muted px-2 py-0.5 text-[0.65rem] font-medium tracking-wide text-ink-muted uppercase"
+						>
+							Disabled
+						</span>
+					{/if}
+				{/if}
+			</div>
+			<p class="mt-0.5 text-xs text-ink-muted">
+				Configure an OpenAI-compatible cloud API or local model (Ollama, LM Studio) for
+				{#if activeWorkspace}
+					<strong>{activeWorkspace.name}</strong>.
+				{:else}
+					this workspace.
+				{/if}
+			</p>
+		</div>
+	</div>
+
+	{#if aiError}
+		<div
+			role="alert"
+			class="mt-3 rounded-xl border border-negative/40 bg-negative/5 p-3 text-sm text-negative"
+		>
+			{aiError}
+		</div>
+	{/if}
+	{#if aiNotice}
+		<div
+			role="status"
+			class="mt-3 rounded-xl border border-positive/40 bg-positive/5 p-3 text-sm text-positive"
+		>
+			{aiNotice}
+		</div>
+	{/if}
+	{#if aiTestResult}
+		<div
+			role="status"
+			class="mt-3 rounded-xl border p-3 text-sm {aiTestResult.ok
+				? 'border-positive/40 bg-positive/5 text-positive'
+				: 'border-negative/40 bg-negative/5 text-negative'}"
+		>
+			<p class="font-semibold">
+				{aiTestResult.ok ? 'Connection OK' : 'Connection failed'} · {aiTestResult.latency_ms} ms
+			</p>
+			<p class="mt-0.5 text-xs">
+				Model: <code class="font-mono">{aiTestResult.model}</code> — {aiTestResult.message}
+			</p>
+		</div>
+	{/if}
+
+	{#if aiLoading}
+		<div class="mt-4 h-24 animate-pulse rounded-xl border border-line bg-surface-muted"></div>
+	{:else}
+		{#if !canEditAI}
+			<p
+				class="mt-3 rounded-xl border border-line bg-surface-muted px-3 py-2 text-xs text-ink-muted"
+			>
+				Only workspace owners or admins can edit AI provider settings.
+			</p>
+		{/if}
+
+		{#if canEditAI}
+			<div class="mt-4 flex flex-wrap items-center gap-2">
+				<span class="text-xs font-medium text-ink-muted">Presets:</span>
+				{#each aiPresets as preset (preset.label)}
+					<button
+						type="button"
+						class="inline-flex min-h-8 items-center justify-center rounded-lg border border-line bg-surface px-2.5 text-xs font-medium text-ink transition-colors hover:bg-surface-muted"
+						onclick={() => applyAIPreset(preset)}
+					>
+						{preset.label}
+					</button>
+				{/each}
+			</div>
+		{/if}
+
+		<form class="mt-4 space-y-4" onsubmit={handleSaveAISettings} novalidate>
+			<label class="flex min-h-9 items-center gap-2 text-sm font-medium">
+				<input
+					type="checkbox"
+					class="size-4 accent-[var(--token-accent)]"
+					bind:checked={aiEnabledInput}
+					disabled={!canEditAI || aiBusy}
+				/>
+				Enable AI for this workspace
+			</label>
+
+			<div class="grid gap-4 sm:grid-cols-2">
+				<div>
+					<label for="ai-base-url" class="text-sm font-medium">API Base URL</label>
+					<input
+						id="ai-base-url"
+						type="url"
+						class="mt-1.5 min-h-10 w-full rounded-xl border border-line bg-surface px-3 text-sm outline-none placeholder:text-ink-muted focus:border-accent disabled:opacity-60"
+						placeholder="https://api.openai.com/v1"
+						bind:value={aiBaseUrlInput}
+						disabled={!canEditAI || aiBusy}
+					/>
+				</div>
+
+				<div>
+					<label for="ai-api-key" class="text-sm font-medium">API Key</label>
+					<input
+						id="ai-api-key"
+						type="password"
+						autocomplete="new-password"
+						class="mt-1.5 min-h-10 w-full rounded-xl border border-line bg-surface px-3 text-sm outline-none placeholder:text-ink-muted focus:border-accent disabled:opacity-60"
+						placeholder={aiSettings?.has_api_key
+							? 'Saved (enter a new key to replace)'
+							: 'Optional for local Ollama / LM Studio'}
+						bind:value={aiApiKeyInput}
+						disabled={!canEditAI || aiBusy || aiClearApiKey}
+					/>
+					{#if canEditAI && aiSettings?.has_api_key}
+						<label class="mt-1.5 flex items-center gap-2 text-xs text-ink-muted">
+							<input
+								type="checkbox"
+								class="size-3.5 accent-[var(--token-accent)]"
+								bind:checked={aiClearApiKey}
+								disabled={aiBusy}
+							/>
+							Clear stored key
+						</label>
+					{/if}
+				</div>
+
+				<div>
+					<label for="ai-model" class="text-sm font-medium">Chat Model</label>
+					<input
+						id="ai-model"
+						type="text"
+						class="mt-1.5 min-h-10 w-full rounded-xl border border-line bg-surface px-3 text-sm outline-none placeholder:text-ink-muted focus:border-accent disabled:opacity-60"
+						placeholder="gpt-4o-mini"
+						bind:value={aiModelInput}
+						disabled={!canEditAI || aiBusy}
+					/>
+				</div>
+
+				<div>
+					<label for="ai-vision-model" class="text-sm font-medium"
+						>Vision Model <span class="text-xs font-normal text-ink-muted">(optional)</span></label
+					>
+					<input
+						id="ai-vision-model"
+						type="text"
+						class="mt-1.5 min-h-10 w-full rounded-xl border border-line bg-surface px-3 text-sm outline-none placeholder:text-ink-muted focus:border-accent disabled:opacity-60"
+						placeholder="Defaults to chat model"
+						bind:value={aiVisionModelInput}
+						disabled={!canEditAI || aiBusy}
+					/>
+				</div>
+
+				<div>
+					<label for="ai-timeout" class="text-sm font-medium">Timeout (seconds)</label>
+					<input
+						id="ai-timeout"
+						type="number"
+						min="5"
+						max="120"
+						class="mt-1.5 min-h-10 w-full rounded-xl border border-line bg-surface px-3 text-sm outline-none focus:border-accent disabled:opacity-60"
+						bind:value={aiTimeoutInput}
+						disabled={!canEditAI || aiBusy}
+					/>
+				</div>
+			</div>
+
+			{#if canEditAI}
+				<div class="flex flex-wrap gap-2">
+					<button
+						type="submit"
+						class="inline-flex min-h-10 items-center justify-center rounded-xl bg-accent px-4 text-sm font-semibold text-on-accent transition-colors hover:bg-accent-strong disabled:opacity-60"
+						disabled={aiBusy || aiTesting}
+					>
+						{aiBusy ? 'Saving…' : 'Save AI settings'}
+					</button>
+					<button
+						type="button"
+						class="inline-flex min-h-10 items-center justify-center rounded-xl border border-line bg-surface px-4 text-sm font-semibold text-ink transition-colors hover:bg-surface-muted disabled:opacity-60"
+						disabled={aiBusy || aiTesting}
+						onclick={() => void handleTestAIConnection()}
+					>
+						{aiTesting ? 'Testing…' : 'Test connection'}
+					</button>
+					{#if aiSettings?.source === 'workspace'}
+						<button
+							type="button"
+							class="inline-flex min-h-10 items-center justify-center rounded-xl border border-negative/40 bg-surface px-4 text-sm font-semibold text-negative transition-colors hover:bg-negative/5 disabled:opacity-60"
+							disabled={aiBusy || aiTesting}
+							onclick={() => void handleResetAISettings()}
+						>
+							Reset to server default
+						</button>
+					{/if}
+				</div>
+			{/if}
+
+			<p class="text-xs text-ink-muted">
+				API keys are encrypted at rest with AES-256-GCM (derived from <code
+					class="rounded bg-surface-muted px-1 py-0.5 font-mono">TOKEN_PEPPER</code
+				>) and never returned after saving. Receipt images are sent to the configured AI provider
+				only when you explicitly request AI processing.
+			</p>
+		</form>
+	{/if}
 </section>
 
 <!-- Admin Panel -->

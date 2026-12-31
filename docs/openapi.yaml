@@ -819,6 +819,66 @@ paths:
       responses:
         "204":
           description: Mapping deleted
+  /api/v1/settings/ai:
+    get:
+      summary: Get effective AI provider configuration for the active workspace
+      responses:
+        "200":
+          description: Effective AI settings (never includes API keys)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkspaceAISettings"
+    put:
+      summary: Save workspace-specific OpenAI-compatible AI settings (owner or admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateWorkspaceAISettingsInput"
+      responses:
+        "200":
+          description: Saved workspace AI settings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkspaceAISettings"
+        "400":
+          description: Invalid configuration
+        "403":
+          description: Workspace owner or admin access required
+    delete:
+      summary: Remove workspace-specific AI overrides and revert to server fallback (owner or admin)
+      responses:
+        "200":
+          description: Effective AI settings after reset
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkspaceAISettings"
+        "403":
+          description: Workspace owner or admin access required
+  /api/v1/settings/ai/test:
+    post:
+      summary: Probe an OpenAI-compatible AI endpoint without saving (owner or admin)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TestAIConnectionInput"
+      responses:
+        "200":
+          description: Connection probe result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TestAIConnectionResult"
+        "400":
+          description: Invalid configuration
+        "403":
+          description: Workspace owner or admin access required
 components:
   schemas:
     Account:
@@ -1358,4 +1418,81 @@ components:
         token:
           $ref: "#/components/schemas/ApiToken"
         plaintext:
+          type: string
+    WorkspaceAISettings:
+      type: object
+      properties:
+        workspace_id:
+          type: string
+        source:
+          type: string
+          enum:
+            - workspace
+            - server
+            - none
+        enabled:
+          type: boolean
+        base_url:
+          type: string
+        has_api_key:
+          type: boolean
+        model:
+          type: string
+        vision_model:
+          type: string
+        timeout_seconds:
+          type: integer
+          minimum: 5
+          maximum: 120
+        server_fallback:
+          type: boolean
+        updated_at:
+          type: string
+          format: date-time
+    UpdateWorkspaceAISettingsInput:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+        base_url:
+          type: string
+        api_key:
+          type: string
+          description: Optional API key; omitted or empty preserves any existing encrypted key.
+        clear_api_key:
+          type: boolean
+        model:
+          type: string
+        vision_model:
+          type: string
+        timeout_seconds:
+          type: integer
+          minimum: 5
+          maximum: 120
+    TestAIConnectionInput:
+      type: object
+      properties:
+        base_url:
+          type: string
+        api_key:
+          type: string
+        clear_api_key:
+          type: boolean
+        model:
+          type: string
+        timeout_seconds:
+          type: integer
+          minimum: 5
+          maximum: 120
+    TestAIConnectionResult:
+      type: object
+      properties:
+        ok:
+          type: boolean
+        latency_ms:
+          type: integer
+          format: int64
+        model:
+          type: string
+        message:
           type: string

@@ -115,7 +115,7 @@ tokens (`T-502`) are complete.
 | T-503 | Update `TASKS.md` and `README.md` for M4 completion and M5 progress | `[x]` | `docs: update TASKS and README for M4 completion and M5 progress` |
 | T-508a | Multi-workspace create/delete, `ADMIN_TAILSCALE_LOGINS` admin APIs, `telegram_links` table, and Telegram `/workspace` switching | `[x]` | `feat(workspaces): add workspace creation, admin APIs, and Telegram user mapping` |
 | T-508b | Settings UI for Workspaces & Sharing and Admin Telegram user mapping panel | `[x]` | `feat(web): add workspace management and admin Telegram mapping UI` |
-| T-504 | Per-workspace OpenAI-compatible AI configuration (AES-256-GCM encrypted API key at rest, cloud or local Ollama/LM Studio, server-env fallback, Settings UI + test connection) | `[ ]` | |
+| T-504 | Per-workspace OpenAI-compatible AI configuration (AES-256-GCM encrypted API key at rest, cloud or local Ollama/LM Studio, server-env fallback, Settings UI + test connection) | `[x]` | `feat(ai): add per-workspace AI configuration and Settings UI` |
 | T-505 | CSV/JSON export and import | `[ ]` | |
 | T-506 | Recurring transactions (bills, salary, subscriptions) | `[ ]` | |
 | T-507 | Playwright E2E smoke tests and container build gate in CI | `[ ]` | |
@@ -159,3 +159,4 @@ These are recorded as D1–D13 in `docs/TECH_SPEC.md` §16.
 | 2026-11-04 | T-205 added tag spending and monthly trend charts, budget burn-down, and a local what-if simulator. |
 | 2026-12-30 | Deployed v1 (M0–M4) on Tailscale Quadlet; completed Telegram manual parser, credit limits, collapsible filters, nightly backup timer (`T-501`), and hashed API tokens + Settings UI (`T-502`). |
 | 2026-12-30 | Added multi-workspace creation/deletion, `ADMIN_TAILSCALE_LOGINS` admin panel, `telegram_links` mapping, and Telegram `/workspace` switching (`T-508a`, `T-508b`). |
+| 2027-01-01 | Added per-workspace OpenAI-compatible AI configuration with AES-256-GCM encrypted API keys, server-env fallback, connection testing, Telegram/receipt wiring, and Settings UI (`T-504`). |

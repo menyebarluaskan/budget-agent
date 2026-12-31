@@ -319,3 +319,36 @@ func TestTelegramLinksAndWorkspaceSwitching(t *testing.T) {
 		t.Fatalf("unexpected workspace list output:\n%s", out)
 	}
 }
+
+func TestResolveAIPerWorkspace(t *testing.T) {
+	ctx := context.Background()
+	bot := openTestBot(t, config.Config{DefaultCurrency: "IDR", TokenPepper: "tg-ai-test-pepper"})
+
+	uid, wsA, err := accounts.EnsurePersonalWorkspaceUser(ctx, bot.db, "owner@example.com")
+	if err != nil {
+		t.Fatalf("ensure user: %v", err)
+	}
+	wsB, err := bot.workspacesSvc.CreateWorkspace(ctx, uid, "NoAI")
+	if err != nil {
+		t.Fatalf("create wsB: %v", err)
+	}
+
+	if _, err := bot.aiSettings.Update(ctx, wsA, ai.UpdateSettingsInput{
+		Enabled:        true,
+		BaseURL:        "http://127.0.0.1:11434/v1",
+		APIKey:         "sk-ws-a",
+		Model:          "qwen2.5:7b",
+		TimeoutSeconds: 30,
+	}); err != nil {
+		t.Fatalf("update wsA ai settings: %v", err)
+	}
+
+	prov, enabled, err := bot.resolveAI(ctx, wsA)
+	if err != nil || !enabled || prov == nil {
+		t.Fatalf("resolveAI(wsA) = (%v, %v, %v), want enabled provider", prov, enabled, err)
+	}
+	prov, enabled, err = bot.resolveAI(ctx, wsB.ID)
+	if err != nil || enabled || prov != nil {
+		t.Fatalf("resolveAI(wsB) = (%v, %v, %v), want disabled", prov, enabled, err)
+	}
+}

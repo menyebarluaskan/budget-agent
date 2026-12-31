@@ -36,6 +36,9 @@ same API through MCP.
 
 - Receipt OCR with a summary and suggested tags.
 - Add transactions from a chat message.
+- Per-workspace OpenAI-compatible AI configuration in Settings (cloud APIs or
+  local Ollama/LM Studio, encrypted API keys at rest, connection test, and
+  optional server-env fallback).
 - MCP tools for querying and drafting transactions.
 
 ### Web frontend
@@ -95,7 +98,7 @@ The full rationale, data model, API surface, security rules, and decisions are i
 | M2 — Web frontend | Complete: app shell, dashboard with charts, transaction flow, budget/account screens, credit limits, workspaces, PWA |
 | M3 — AI, MCP, WhatsApp | Complete (WhatsApp deferred by D5): MCP server, AI adapter, receipt OCR with explicit AI consent, audit log, Telegram bot |
 | M4 — Deployment and operations | Complete: multi-stage Containerfile, Quadlet pod, Tailscale sidecar, backup command, runbook — live |
-| M5 — Hardening and v1.1 | In progress: nightly backup timer, hashed Bearer API tokens & Settings UI; AI provider setup, export/import, recurring tx next |
+| M5 — Hardening and v1.1 | In progress: nightly backup timer, hashed Bearer API tokens, per-workspace AI config & Settings UI; export/import, recurring tx, E2E next |
 
 ## Testing
 

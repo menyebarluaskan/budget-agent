@@ -12,6 +12,7 @@ import {
 	deleteBudget,
 	deleteTelegramLink,
 	deleteTransaction,
+	getAISettings,
 	getBudget,
 	getBudgetTrend,
 	getDashboard,
@@ -24,7 +25,10 @@ import {
 	listTelegramLinks,
 	listTokens,
 	listTransactions,
+	resetAISettings,
 	revokeToken,
+	testAIConnection,
+	updateAISettings,
 	updateAccount,
 	updateBudget,
 	updateTag,
@@ -41,7 +45,8 @@ import type {
 	SpendingAnalytics,
 	Tag,
 	TelegramLink,
-	Transaction
+	Transaction,
+	WorkspaceAISettings
 } from './types';
 
 const dashboard: Dashboard = {
@@ -641,6 +646,80 @@ describe('workspace & admin API', () => {
 		const delFetcher = vi.fn(async () => new Response(null, { status: 204 }));
 		await expect(deleteTelegramLink(45730196, delFetcher)).resolves.toBeUndefined();
 		expect(delFetcher).toHaveBeenCalledWith('/api/v1/admin/telegram-links/45730196', {
+			method: 'DELETE',
+			headers: { Accept: 'application/json' }
+		});
+	});
+});
+
+describe('workspace AI settings API', () => {
+	const aiFixture: WorkspaceAISettings = {
+		workspace_id: 'ws1',
+		source: 'workspace',
+		enabled: true,
+		base_url: 'https://api.openai.com/v1',
+		has_api_key: true,
+		model: 'gpt-4o-mini',
+		vision_model: '',
+		timeout_seconds: 30,
+		server_fallback: false,
+		updated_at: '2027-01-01T00:00:00Z'
+	};
+
+	it('gets, updates, tests, and resets AI settings', async () => {
+		const getFetcher = vi.fn(async () => response(aiFixture));
+		await expect(getAISettings(getFetcher)).resolves.toEqual(aiFixture);
+		expect(getFetcher).toHaveBeenCalledWith('/api/v1/settings/ai', {
+			headers: { Accept: 'application/json' }
+		});
+
+		const putFetcher = vi.fn(async () => response(aiFixture));
+		await expect(
+			updateAISettings(
+				{
+					enabled: true,
+					base_url: 'https://api.openai.com/v1',
+					api_key: 'sk-test',
+					model: 'gpt-4o-mini',
+					timeout_seconds: 30
+				},
+				putFetcher
+			)
+		).resolves.toEqual(aiFixture);
+		expect(putFetcher).toHaveBeenCalledWith('/api/v1/settings/ai', {
+			method: 'PUT',
+			headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				enabled: true,
+				base_url: 'https://api.openai.com/v1',
+				api_key: 'sk-test',
+				model: 'gpt-4o-mini',
+				timeout_seconds: 30
+			})
+		});
+
+		const testResult = { ok: true, latency_ms: 42, model: 'gpt-4o-mini', message: 'Connected' };
+		const testFetcher = vi.fn(async () => response(testResult));
+		await expect(testAIConnection({ model: 'gpt-4o-mini' }, testFetcher)).resolves.toEqual(
+			testResult
+		);
+		expect(testFetcher).toHaveBeenCalledWith('/api/v1/settings/ai/test', {
+			method: 'POST',
+			headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+			body: JSON.stringify({ model: 'gpt-4o-mini' })
+		});
+
+		const resetFixture: WorkspaceAISettings = {
+			...aiFixture,
+			source: 'none',
+			enabled: false,
+			has_api_key: false,
+			base_url: '',
+			model: ''
+		};
+		const resetFetcher = vi.fn(async () => response(resetFixture));
+		await expect(resetAISettings(resetFetcher)).resolves.toEqual(resetFixture);
+		expect(resetFetcher).toHaveBeenCalledWith('/api/v1/settings/ai', {
 			method: 'DELETE',
 			headers: { Accept: 'application/json' }
 		});

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -62,12 +63,126 @@ type OpenAI struct {
 	client *http.Client
 }
 
+// TestConnectionResult reports the outcome of an AI endpoint probe.
+type TestConnectionResult struct {
+	OK        bool   `json:"ok"`
+	LatencyMS int64  `json:"latency_ms"`
+	Model     string `json:"model"`
+	Message   string `json:"message"`
+}
+
 // NewOpenAI constructs an OpenAI-compatible provider.
 func NewOpenAI(cfg OpenAIConfig) *OpenAI {
-	if cfg.Timeout == 0 {
+	cfg.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if cfg.Timeout <= 0 {
 		cfg.Timeout = 30 * time.Second
 	}
 	return &OpenAI{cfg: cfg, client: &http.Client{Timeout: cfg.Timeout}}
+}
+
+func stripJSONFences(s string) string {
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "```") {
+		if nl := strings.IndexByte(s, '\n'); nl != -1 {
+			s = s[nl+1:]
+		} else {
+			s = strings.TrimPrefix(s, "```")
+		}
+		if end := strings.LastIndex(s, "```"); end != -1 {
+			s = s[:end]
+		}
+		s = strings.TrimSpace(s)
+	}
+	return s
+}
+
+func redactAndTruncate(msg, secret string, maxLen int) string {
+	if secret != "" {
+		msg = strings.ReplaceAll(msg, secret, "[redacted]")
+	}
+	msg = strings.TrimSpace(msg)
+	if len(msg) > maxLen {
+		return msg[:maxLen] + "..."
+	}
+	return msg
+}
+
+// TestConnection performs a minimal chat completion request to verify endpoint
+// reachability, credentials, and model availability.
+func (o *OpenAI) TestConnection(ctx context.Context) TestConnectionResult {
+	start := time.Now()
+	reqBody := chatRequest{
+		Model: o.cfg.Model,
+		Messages: []chatMessage{
+			{Role: "user", Content: "Reply with OK."},
+		},
+	}
+	b, _ := json.Marshal(reqBody)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, o.cfg.BaseURL+"/chat/completions", bytes.NewReader(b))
+	if err != nil {
+		return TestConnectionResult{
+			OK:        false,
+			LatencyMS: time.Since(start).Milliseconds(),
+			Model:     o.cfg.Model,
+			Message:   redactAndTruncate(err.Error(), o.cfg.APIKey, 300),
+		}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if o.cfg.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+o.cfg.APIKey)
+	}
+	resp, err := o.client.Do(req)
+	latency := time.Since(start).Milliseconds()
+	if err != nil {
+		return TestConnectionResult{
+			OK:        false,
+			LatencyMS: latency,
+			Model:     o.cfg.Model,
+			Message:   redactAndTruncate(err.Error(), o.cfg.APIKey, 300),
+		}
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+	if resp.StatusCode >= 400 {
+		msg := fmt.Sprintf("%s: %s", resp.Status, string(raw))
+		return TestConnectionResult{
+			OK:        false,
+			LatencyMS: latency,
+			Model:     o.cfg.Model,
+			Message:   redactAndTruncate(msg, o.cfg.APIKey, 300),
+		}
+	}
+	var cr chatResponse
+	if err := json.Unmarshal(raw, &cr); err != nil {
+		return TestConnectionResult{
+			OK:        false,
+			LatencyMS: latency,
+			Model:     o.cfg.Model,
+			Message:   redactAndTruncate("invalid response JSON: "+err.Error(), o.cfg.APIKey, 300),
+		}
+	}
+	if cr.Error != nil && cr.Error.Message != "" {
+		return TestConnectionResult{
+			OK:        false,
+			LatencyMS: latency,
+			Model:     o.cfg.Model,
+			Message:   redactAndTruncate(cr.Error.Message, o.cfg.APIKey, 300),
+		}
+	}
+	if len(cr.Choices) == 0 {
+		return TestConnectionResult{
+			OK:        false,
+			LatencyMS: latency,
+			Model:     o.cfg.Model,
+			Message:   "endpoint returned no choices",
+		}
+	}
+	return TestConnectionResult{
+		OK:        true,
+		LatencyMS: latency,
+		Model:     o.cfg.Model,
+		Message:   "Connected successfully",
+	}
 }
 
 type chatMessage struct {
@@ -92,7 +207,7 @@ type chatResponse struct {
 	} `json:"error,omitempty"`
 }
 
-const parseSystemPrompt = `You are a budgeting assistant. Given a short text describing a purchase or income, extract a single transaction. Respond ONLY with a JSON object matching this schema: {"account_name": string, "amount_minor": integer (signed: negative for expense, positive for income), "occurred_at": ISO8601 string or "", "description": string, "notes": string, "tag_names": [string], "confidence": number 0-1}. Do not include any other text.`
+const parseSystemPrompt = `You are a budgeting assistant. Given a short text describing a purchase or income, extract a single transaction. Respond ONLY with a JSON object matching this schema: {"account_name": string, "amount_minor": integer (signed: negative for expense, positive for income), "occurred_at": ISO8601 string or "", "description": string, "notes": string, "tag_names": [string], "confidence": number 0-1}. For 2-decimal currencies including USD and IDR, amount_minor is major units * 100 (for example, 15,000 IDR is -1500000). For 0-decimal currencies (JPY, KRW, VND), use whole units. Do not include any other text.`
 
 func (o *OpenAI) ParseTransaction(ctx context.Context, in ParseInput) (TransactionDraft, error) {
 	userMsg := in.Text
@@ -145,7 +260,7 @@ func (o *OpenAI) ParseTransaction(ctx context.Context, in ParseInput) (Transacti
 		return TransactionDraft{}, fmt.Errorf("no choices returned")
 	}
 	var draft TransactionDraft
-	if err := json.Unmarshal([]byte(cr.Choices[0].Message.Content), &draft); err != nil {
+	if err := json.Unmarshal([]byte(stripJSONFences(cr.Choices[0].Message.Content)), &draft); err != nil {
 		return TransactionDraft{}, fmt.Errorf("invalid ai output: %w", err)
 	}
 	return draft, nil
@@ -165,9 +280,9 @@ func NewFromConfig(enabled bool, baseURL, apiKey, model, visionModel string, tim
 	}), true
 }
 
-const receiptSystemPrompt = `You are a receipt parser. Given a receipt image, extract: merchant, occurred_at (ISO8601 or ""), total_minor (integer, cents), tax_minor (integer or 0), tag_names (array of suggested tags), line_items (array of "name: amount" strings). Respond ONLY with a JSON object with those keys. All fields nullable/optional; use 0 or "" when unknown.`
+const receiptSystemPrompt = `You are a receipt parser. Given a receipt image, extract: merchant, occurred_at (ISO8601 or ""), total_minor (integer), tax_minor (integer or 0), tag_names (array of suggested tags), line_items (array of "name: amount" strings). For 2-decimal currencies including USD and IDR, total_minor and tax_minor are major units * 100 (for example, 15,000 IDR is 1500000). For 0-decimal currencies (JPY, KRW, VND), use whole units. Respond ONLY with a JSON object with those keys. All fields nullable/optional; use 0 or "" when unknown.`
 
-const receiptTextSystemPrompt = `You are a receipt parser. Given OCR text from a receipt, extract: merchant, occurred_at (ISO8601 or ""), total_minor (integer, cents), tax_minor (integer or 0), tag_names (array of suggested tags), line_items (array of "name: amount" strings). Respond ONLY with a JSON object with those keys. All fields nullable/optional; use 0 or "" when unknown.`
+const receiptTextSystemPrompt = `You are a receipt parser. Given OCR text from a receipt, extract: merchant, occurred_at (ISO8601 or ""), total_minor (integer), tax_minor (integer or 0), tag_names (array of suggested tags), line_items (array of "name: amount" strings). For 2-decimal currencies including USD and IDR, total_minor and tax_minor are major units * 100 (for example, 15,000 IDR is 1500000). For 0-decimal currencies (JPY, KRW, VND), use whole units. Respond ONLY with a JSON object with those keys. All fields nullable/optional; use 0 or "" when unknown.`
 
 func join(ss []string) string {
 	out := ""
@@ -240,7 +355,7 @@ func (o *OpenAI) ExtractReceipt(ctx context.Context, image []byte, mime string) 
 		return ReceiptDraft{}, fmt.Errorf("no choices returned")
 	}
 	var draft ReceiptDraft
-	if err := json.Unmarshal([]byte(cr.Choices[0].Message.Content), &draft); err != nil {
+	if err := json.Unmarshal([]byte(stripJSONFences(cr.Choices[0].Message.Content)), &draft); err != nil {
 		return ReceiptDraft{}, fmt.Errorf("invalid ai output: %w", err)
 	}
 	return draft, nil
@@ -282,7 +397,7 @@ func (o *OpenAI) ParseReceiptText(ctx context.Context, ocrText string) (ReceiptD
 		return ReceiptDraft{}, fmt.Errorf("no choices returned")
 	}
 	var draft ReceiptDraft
-	if err := json.Unmarshal([]byte(cr.Choices[0].Message.Content), &draft); err != nil {
+	if err := json.Unmarshal([]byte(stripJSONFences(cr.Choices[0].Message.Content)), &draft); err != nil {
 		return ReceiptDraft{}, fmt.Errorf("invalid ai output: %w", err)
 	}
 	return draft, nil

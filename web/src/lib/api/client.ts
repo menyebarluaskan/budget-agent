@@ -24,6 +24,8 @@ import type {
 	TagUpdate,
 	TelegramLink,
 	TelegramLinkInput,
+	TestAIConnectionInput,
+	TestAIConnectionResult,
 	Transaction,
 	TransactionFilters,
 	TransactionInput,
@@ -31,7 +33,9 @@ import type {
 	TransactionUpdate,
 	Transfer,
 	TransferInput,
+	UpdateWorkspaceAISettingsInput,
 	Workspace,
+	WorkspaceAISettings,
 	WorkspaceInvite,
 	WorkspaceMember
 } from './types';
@@ -545,4 +549,36 @@ export function createToken(
 /** Revoke an API token immediately. */
 export function revokeToken(id: string, fetcher: Fetcher = fetch): Promise<void> {
 	return requestVoid(`/api/v1/tokens/${encodeURIComponent(id)}`, fetcher, { method: 'DELETE' });
+}
+
+/** Fetch the effective AI provider configuration for the active workspace. */
+export function getAISettings(fetcher: Fetcher = fetch): Promise<WorkspaceAISettings> {
+	return requestJSON<WorkspaceAISettings>('/api/v1/settings/ai', fetcher);
+}
+
+/** Save workspace-specific OpenAI-compatible AI settings (owner or admin only). */
+export function updateAISettings(
+	input: UpdateWorkspaceAISettingsInput,
+	fetcher: Fetcher = fetch
+): Promise<WorkspaceAISettings> {
+	return requestJSON<WorkspaceAISettings>('/api/v1/settings/ai', fetcher, {
+		method: 'PUT',
+		body: JSON.stringify(input)
+	});
+}
+
+/** Remove workspace-specific AI overrides and revert to server-env fallback. */
+export function resetAISettings(fetcher: Fetcher = fetch): Promise<WorkspaceAISettings> {
+	return requestJSON<WorkspaceAISettings>('/api/v1/settings/ai', fetcher, { method: 'DELETE' });
+}
+
+/** Probe an AI endpoint without saving settings (owner or admin only). */
+export function testAIConnection(
+	input: TestAIConnectionInput = {},
+	fetcher: Fetcher = fetch
+): Promise<TestAIConnectionResult> {
+	return requestJSON<TestAIConnectionResult>('/api/v1/settings/ai/test', fetcher, {
+		method: 'POST',
+		body: JSON.stringify(input)
+	});
 }
