@@ -114,13 +114,13 @@ func TestCreateTransactionAndFormatters(t *testing.T) {
 		t.Fatal("expected error when workspace has no accounts")
 	}
 
-	// Create accounts.
+	// Create accounts (IDR stored in 2-decimal minor units: x100).
 	wallet, err := bot.accountsSvc.Create(ctx, accounts.CreateInput{
 		WorkspaceID:         wsID,
 		Name:                "Wallet",
 		Type:                "wallet",
 		Currency:            "IDR",
-		OpeningBalanceMinor: 100000,
+		OpeningBalanceMinor: 10000000,
 	})
 	if err != nil {
 		t.Fatalf("create wallet: %v", err)
@@ -130,7 +130,7 @@ func TestCreateTransactionAndFormatters(t *testing.T) {
 		Name:                "Savings",
 		Type:                "savings",
 		Currency:            "IDR",
-		OpeningBalanceMinor: 500000,
+		OpeningBalanceMinor: 50000000,
 	})
 	if err != nil {
 		t.Fatalf("create savings: %v", err)
@@ -144,7 +144,7 @@ func TestCreateTransactionAndFormatters(t *testing.T) {
 
 	// Default account fallback + auto-created tag + source="telegram".
 	tx1, err := bot.createTransaction(ctx, wsID, &ai.TransactionDraft{
-		AmountMinor: -15000,
+		AmountMinor: -1500000,
 		OccurredAt:  now.Format(time.RFC3339),
 		Description: "coffee",
 		TagNames:    []string{"food"},
@@ -165,7 +165,7 @@ func TestCreateTransactionAndFormatters(t *testing.T) {
 	// Case-insensitive account match.
 	tx2, err := bot.createTransaction(ctx, wsID, &ai.TransactionDraft{
 		AccountName: "savings",
-		AmountMinor: 50000,
+		AmountMinor: 5000000,
 		OccurredAt:  now.Format(time.RFC3339),
 		Description: "bonus",
 	})
@@ -185,7 +185,7 @@ func TestCreateTransactionAndFormatters(t *testing.T) {
 		t.Fatalf("expected 1 tag, got %d", len(tagList))
 	}
 	_, err = bot.createTransaction(ctx, wsID, &ai.TransactionDraft{
-		AmountMinor: -25000,
+		AmountMinor: -2500000,
 		OccurredAt:  now.Format(time.RFC3339),
 		Description: "lunch",
 		TagNames:    []string{"FOOD"},
@@ -202,7 +202,7 @@ func TestCreateTransactionAndFormatters(t *testing.T) {
 	_, err = bot.budgetsSvc.Create(ctx, budgets.CreateInput{
 		WorkspaceID: wsID,
 		Name:        "Food",
-		AmountMinor: 100000,
+		AmountMinor: 10000000,
 		Period:      "monthly",
 		StartDate:   "2026-12-01",
 		TagIDs:      []string{tagList[0].ID},
@@ -212,13 +212,13 @@ func TestCreateTransactionAndFormatters(t *testing.T) {
 	}
 
 	// Create a credit account with a limit and verify /accounts displays limit & available credit.
-	limit := int64(10000000)
+	limit := int64(1000000000)
 	if _, err := bot.accountsSvc.Create(ctx, accounts.CreateInput{
 		WorkspaceID:         wsID,
 		Name:                "Visa",
 		Type:                "credit",
 		Currency:            "IDR",
-		OpeningBalanceMinor: -500000,
+		OpeningBalanceMinor: -50000000,
 		CreditLimitMinor:    &limit,
 	}); err != nil {
 		t.Fatalf("create credit account: %v", err)
@@ -229,13 +229,13 @@ func TestCreateTransactionAndFormatters(t *testing.T) {
 	if err != nil {
 		t.Fatalf("formatAccounts: %v", err)
 	}
-	if !strings.Contains(accOut, "IDR 60,000") {
-		t.Errorf("expected Wallet balance IDR 60,000 in output:\n%s", accOut)
+	if !strings.Contains(accOut, "IDR 60,000.00") {
+		t.Errorf("expected Wallet balance IDR 60,000.00 in output:\n%s", accOut)
 	}
-	if !strings.Contains(accOut, "IDR 550,000") {
-		t.Errorf("expected Savings balance IDR 550,000 in output:\n%s", accOut)
+	if !strings.Contains(accOut, "IDR 550,000.00") {
+		t.Errorf("expected Savings balance IDR 550,000.00 in output:\n%s", accOut)
 	}
-	if !strings.Contains(accOut, "(limit IDR 10,000,000, avail IDR 9,500,000)") {
+	if !strings.Contains(accOut, "(limit IDR 10,000,000.00, avail IDR 9,500,000.00)") {
 		t.Errorf("expected credit limit and available credit in output:\n%s", accOut)
 	}
 
@@ -244,7 +244,7 @@ func TestCreateTransactionAndFormatters(t *testing.T) {
 	if err != nil {
 		t.Fatalf("formatBudgets: %v", err)
 	}
-	if !strings.Contains(budOut, "IDR 40,000 / IDR 100,000 (40%)") {
+	if !strings.Contains(budOut, "IDR 40,000.00 / IDR 100,000.00 (40%)") {
 		t.Errorf("unexpected budgets output:\n%s", budOut)
 	}
 

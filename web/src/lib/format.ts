@@ -3,25 +3,38 @@ import type { DateRange } from './api/types';
 const DEFAULT_LOCALE = 'en-US';
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 
-/** Number of decimal places used by a currency (for example, 0 for IDR). */
-export function currencyFractionDigits(currency: string, locale = DEFAULT_LOCALE): number {
-	try {
-		const options = new Intl.NumberFormat(locale, {
-			style: 'currency',
-			currency
-		}).resolvedOptions();
-		return options.maximumFractionDigits ?? 2;
-	} catch {
-		return 2;
-	}
+const ZERO_DECIMAL_CURRENCIES = new Set([
+	'JPY',
+	'KRW',
+	'VND',
+	'CLP',
+	'PYG',
+	'UGX',
+	'RWF',
+	'XOF',
+	'XAF'
+]);
+
+/**
+ * Number of decimal places used by a currency. Uses an explicit ISO 4217 list
+ * so IDR (and other currencies whose ICU defaults vary by browser) stays
+ * consistent across Chrome, Safari, Firefox, and Node.
+ */
+export function currencyFractionDigits(currency: string): number {
+	return ZERO_DECIMAL_CURRENCIES.has(currency.trim().toUpperCase()) ? 0 : 2;
 }
 
 /** Format integer minor units as a localized currency amount. */
 export function formatMoney(minor: number, currency: string, locale = DEFAULT_LOCALE): string {
-	const digits = currencyFractionDigits(currency, locale);
+	const digits = currencyFractionDigits(currency);
 	const major = minor / 10 ** digits;
 	try {
-		return new Intl.NumberFormat(locale, { style: 'currency', currency })
+		return new Intl.NumberFormat(locale, {
+			style: 'currency',
+			currency,
+			minimumFractionDigits: digits,
+			maximumFractionDigits: digits
+		})
 			.format(major)
 			.replace(/[\u00a0\u202f]/g, ' ');
 	} catch {

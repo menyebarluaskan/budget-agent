@@ -12,8 +12,9 @@ Tmpfs=/tmp
 NoNewPrivileges=true
 Volume=%h/.local/share/budget-agent/data:/data:Z,U
 EnvironmentFile=%h/.config/budget-agent/budget-agent.env
-HealthCmd=/budget-agent healthcheck
+HealthCmd=["/budget-agent", "healthcheck"]
 HealthInterval=30s
+HealthStartPeriod=10s
 HealthOnFailure=kill
 
 [Service]

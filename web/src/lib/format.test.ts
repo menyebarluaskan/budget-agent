@@ -19,13 +19,13 @@ import {
 
 describe('money formatting', () => {
 	it('respects currency minor units', () => {
-		expect(currencyFractionDigits('IDR')).toBe(0);
+		expect(currencyFractionDigits('IDR')).toBe(2);
 		expect(currencyFractionDigits('USD')).toBe(2);
 		expect(currencyFractionDigits('JPY')).toBe(0);
 	});
 
 	it('formats integer minor units', () => {
-		expect(formatMoney(100_000, 'IDR')).toBe('IDR 100,000');
+		expect(formatMoney(100_000, 'IDR')).toBe('IDR 1,000.00');
 		expect(formatMoney(12_345, 'USD')).toBe('$123.45');
 		expect(formatMoney(1_234, 'JPY')).toBe('¥1,234');
 		expect(formatMoney(-2_500, 'USD')).toBe('-$25.00');
@@ -36,8 +36,8 @@ describe('money formatting', () => {
 	});
 
 	it('marks positive amounts as income', () => {
-		expect(formatSignedMoney(10_000, 'IDR')).toBe('+IDR 10,000');
-		expect(formatSignedMoney(-30_000, 'IDR')).toBe('-IDR 30,000');
+		expect(formatSignedMoney(10_000, 'IDR')).toBe('+IDR 100.00');
+		expect(formatSignedMoney(-30_000, 'IDR')).toBe('-IDR 300.00');
 	});
 
 	it('parses signed major units into minor units', () => {

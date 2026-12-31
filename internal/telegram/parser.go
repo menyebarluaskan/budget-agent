@@ -13,7 +13,6 @@ import (
 )
 
 var zeroDecimalCurrencies = map[string]bool{
-	"IDR": true,
 	"JPY": true,
 	"KRW": true,
 	"VND": true,
@@ -177,30 +176,46 @@ func ParseManualTransaction(text, defaultCurrency string, accountNames []string,
 		working = working[:loc[0]] + " " + working[loc[1]:]
 	}
 
-	// 3. Extract account (@"Account Name", @Account, or from/to <known account>).
+	// 3. Extract account (@"Account Name", @Known Account Name, @Account, or from/to <known account>).
 	var accountName string
+	sortedAccounts := make([]string, len(accountNames))
+	copy(sortedAccounts, accountNames)
+	sort.Slice(sortedAccounts, func(i, j int) bool {
+		return len(sortedAccounts[i]) > len(sortedAccounts[j])
+	})
 	if loc := reQuotedAccount.FindStringSubmatchIndex(working); loc != nil {
 		accountName = strings.TrimSpace(working[loc[2]:loc[3]])
 		working = working[:loc[0]] + " " + working[loc[1]:]
-	} else if loc := reAccount.FindStringSubmatchIndex(working); loc != nil {
-		accountName = strings.TrimSpace(working[loc[2]:loc[3]])
-		working = working[:loc[0]] + " " + working[loc[1]:]
-	} else if len(accountNames) > 0 {
-		sorted := make([]string, len(accountNames))
-		copy(sorted, accountNames)
-		sort.Slice(sorted, func(i, j int) bool {
-			return len(sorted[i]) > len(sorted[j])
-		})
-		for _, name := range sorted {
+	} else {
+		for _, name := range sortedAccounts {
 			trimmed := strings.TrimSpace(name)
 			if trimmed == "" {
 				continue
 			}
-			pat := regexp.MustCompile(`(?i)(?:^|\s)(?:from|to)\s+` + regexp.QuoteMeta(trimmed) + `(?:\s|$)`)
+			pat := regexp.MustCompile(`(?i)@` + regexp.QuoteMeta(trimmed) + `(?:\s|$)`)
 			if loc := pat.FindStringIndex(working); loc != nil {
 				accountName = trimmed
 				working = working[:loc[0]] + " " + working[loc[1]:]
 				break
+			}
+		}
+		if accountName == "" {
+			if loc := reAccount.FindStringSubmatchIndex(working); loc != nil {
+				accountName = strings.TrimSpace(working[loc[2]:loc[3]])
+				working = working[:loc[0]] + " " + working[loc[1]:]
+			} else if len(sortedAccounts) > 0 {
+				for _, name := range sortedAccounts {
+					trimmed := strings.TrimSpace(name)
+					if trimmed == "" {
+						continue
+					}
+					pat := regexp.MustCompile(`(?i)(?:^|\s)(?:from|to)\s+` + regexp.QuoteMeta(trimmed) + `(?:\s|$)`)
+					if loc := pat.FindStringIndex(working); loc != nil {
+						accountName = trimmed
+						working = working[:loc[0]] + " " + working[loc[1]:]
+						break
+					}
+				}
 			}
 		}
 	}
@@ -335,7 +350,28 @@ func parseAmountToken(tok string, digits int) (int64, int, bool) {
 		return v, sign, true
 	}
 
-	// Decimal currency (e.g. USD): support 1,234.50, 12.50, or 12.
+	// Decimal currency (e.g. IDR, USD): support dot-thousands (15.000, 1.500.000),
+	// comma-thousands with decimal (1,234.50), decimal (12.50), or whole (15000).
+	if strings.Contains(numStr, ".") && !strings.Contains(numStr, ",") {
+		parts := strings.Split(numStr, ".")
+		allThree := len(parts[0]) > 0
+		for _, p := range parts[1:] {
+			if len(p) != 3 {
+				allThree = false
+				break
+			}
+		}
+		if allThree {
+			v, err := strconv.ParseInt(strings.Join(parts, ""), 10, 64)
+			if err != nil {
+				return 0, 0, false
+			}
+			if v > math.MaxInt64/scale {
+				return 0, 0, false
+			}
+			return v * scale, sign, true
+		}
+	}
 	normalized := strings.ReplaceAll(numStr, ",", "")
 	if strings.Count(normalized, ".") > 1 {
 		return 0, 0, false
