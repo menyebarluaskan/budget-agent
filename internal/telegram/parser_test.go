@@ -224,3 +224,145 @@ func TestParseManualTransaction(t *testing.T) {
 		})
 	}
 }
+
+func TestParseManualTransfer(t *testing.T) {
+	now := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	accountNames := []string{"Wallet", "Savings", "Bank BCA", "Credit Card"}
+
+	if !IsTransferIntent("transfer 500k from Wallet to Savings") || !IsTransferIntent("TF @Wallet -> @Savings 100k") {
+		t.Fatal("expected IsTransferIntent to match transfer/tf prefixes")
+	}
+	if IsTransferIntent("coffee 15k") {
+		t.Fatal("expected IsTransferIntent to be false for normal expense")
+	}
+
+	cases := []struct {
+		name     string
+		text     string
+		currency string
+		wantFrom string
+		wantTo   string
+		wantAmt  int64
+		wantDesc string
+		wantDate string
+		wantErr  bool
+	}{
+		{
+			name:     "from to English",
+			text:     "500k from Wallet to Savings",
+			currency: "IDR",
+			wantFrom: "Wallet",
+			wantTo:   "Savings",
+			wantAmt:  50000000,
+			wantDesc: "Transfer",
+			wantDate: "2027-01-01T10:00:00Z",
+		},
+		{
+			name:     "dari ke Indonesian multi-word with description",
+			text:     "1.5jt dari Bank BCA ke Credit Card bayar tagihan",
+			currency: "IDR",
+			wantFrom: "Bank BCA",
+			wantTo:   "Credit Card",
+			wantAmt:  150000000,
+			wantDesc: "bayar tagihan",
+			wantDate: "2027-01-01T10:00:00Z",
+		},
+		{
+			name:     "arrow with @ accounts",
+			text:     "@Wallet -> @Savings 250k",
+			currency: "IDR",
+			wantFrom: "Wallet",
+			wantTo:   "Savings",
+			wantAmt:  25000000,
+			wantDesc: "Transfer",
+			wantDate: "2027-01-01T10:00:00Z",
+		},
+		{
+			name:     "quoted multi-word accounts with arrow and date",
+			text:     `@"Bank BCA" -> @"Credit Card" 500.000 date:2026-12-25`,
+			currency: "IDR",
+			wantFrom: "Bank BCA",
+			wantTo:   "Credit Card",
+			wantAmt:  50000000,
+			wantDesc: "Transfer",
+			wantDate: "2026-12-25T12:00:00Z",
+		},
+		{
+			name:     "two @ mentions with yesterday",
+			text:     "500rb @Wallet @Savings yesterday",
+			currency: "IDR",
+			wantFrom: "Wallet",
+			wantTo:   "Savings",
+			wantAmt:  50000000,
+			wantDesc: "Transfer",
+			wantDate: "2026-12-31T12:00:00Z",
+		},
+		{
+			name:     "known accounts without @ or from",
+			text:     "Bank BCA to Wallet 100k",
+			currency: "IDR",
+			wantFrom: "Bank BCA",
+			wantTo:   "Wallet",
+			wantAmt:  10000000,
+			wantDesc: "Transfer",
+			wantDate: "2027-01-01T10:00:00Z",
+		},
+		{
+			name:     "same account rejected",
+			text:     "100k from Wallet to Wallet",
+			currency: "IDR",
+			wantErr:  true,
+		},
+		{
+			name:     "missing destination rejected",
+			text:     "100k from Wallet",
+			currency: "IDR",
+			wantErr:  true,
+		},
+		{
+			name:     "missing amount rejected",
+			text:     "from Wallet to Savings",
+			currency: "IDR",
+			wantErr:  true,
+		},
+		{
+			name:     "zero amount rejected",
+			text:     "0 from Wallet to Savings",
+			currency: "IDR",
+			wantErr:  true,
+		},
+		{
+			name:     "negative amount rejected",
+			text:     "-50k from Wallet to Savings",
+			currency: "IDR",
+			wantErr:  true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseManualTransfer(tc.text, tc.currency, accountNames, now)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %q, got %+v", tc.text, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error for %q: %v", tc.text, err)
+			}
+			if got.FromAccountName != tc.wantFrom || got.ToAccountName != tc.wantTo {
+				t.Errorf("accounts = (%q -> %q), want (%q -> %q)", got.FromAccountName, got.ToAccountName, tc.wantFrom, tc.wantTo)
+			}
+			if got.AmountMinor != tc.wantAmt {
+				t.Errorf("AmountMinor = %d, want %d", got.AmountMinor, tc.wantAmt)
+			}
+			if got.Description != tc.wantDesc {
+				t.Errorf("Description = %q, want %q", got.Description, tc.wantDesc)
+			}
+			if got.OccurredAt != tc.wantDate {
+				t.Errorf("OccurredAt = %q, want %q", got.OccurredAt, tc.wantDate)
+			}
+		})
+	}
+}

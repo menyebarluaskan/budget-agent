@@ -352,3 +352,79 @@ func TestResolveAIPerWorkspace(t *testing.T) {
 		t.Fatalf("resolveAI(wsB) = (%v, %v, %v), want disabled", prov, enabled, err)
 	}
 }
+
+func TestCreateTransfer(t *testing.T) {
+	ctx := context.Background()
+	bot := openTestBot(t, config.Config{DefaultCurrency: "IDR"})
+	wsID, err := accounts.EnsurePersonalWorkspace(ctx, bot.db, "owner@example.com")
+	if err != nil {
+		t.Fatalf("ensure workspace: %v", err)
+	}
+
+	wallet, err := bot.accountsSvc.Create(ctx, accounts.CreateInput{
+		WorkspaceID:         wsID,
+		Name:                "Wallet",
+		Type:                "wallet",
+		Currency:            "IDR",
+		OpeningBalanceMinor: 100000000,
+	})
+	if err != nil {
+		t.Fatalf("create wallet: %v", err)
+	}
+	limit := int64(500000000)
+	card, err := bot.accountsSvc.Create(ctx, accounts.CreateInput{
+		WorkspaceID:         wsID,
+		Name:                "Credit Card",
+		Type:                "credit",
+		Currency:            "IDR",
+		OpeningBalanceMinor: -50000000,
+		CreditLimitMinor:    &limit,
+	})
+	if err != nil {
+		t.Fatalf("create card: %v", err)
+	}
+	if _, err := bot.accountsSvc.Create(ctx, accounts.CreateInput{
+		WorkspaceID:         wsID,
+		Name:                "USD Wallet",
+		Type:                "wallet",
+		Currency:            "USD",
+		OpeningBalanceMinor: 10000,
+	}); err != nil {
+		t.Fatalf("create usd wallet: %v", err)
+	}
+
+	tr, err := bot.createTransfer(ctx, wsID, &TransferDraft{
+		FromAccountName: "wallet",
+		ToAccountName:   "credit card",
+		AmountMinor:     25000000,
+		OccurredAt:      "2027-01-01T10:00:00Z",
+		Description:     "Pay card",
+	})
+	if err != nil {
+		t.Fatalf("createTransfer: %v", err)
+	}
+	if tr.TransferID == "" || tr.From.Source != "telegram" || tr.To.Source != "telegram" {
+		t.Fatalf("unexpected transfer: %+v", tr)
+	}
+	if tr.From.AmountMinor != -25000000 || tr.To.AmountMinor != 25000000 {
+		t.Fatalf("unexpected leg amounts: %d, %d", tr.From.AmountMinor, tr.To.AmountMinor)
+	}
+
+	wAfter, _ := bot.accountsSvc.Get(ctx, wsID, wallet.ID)
+	cAfter, _ := bot.accountsSvc.Get(ctx, wsID, card.ID)
+	if wAfter.BalanceMinor != 75000000 || cAfter.BalanceMinor != -25000000 {
+		t.Fatalf("balances after transfer = (%d, %d), want (75000000, -25000000)", wAfter.BalanceMinor, cAfter.BalanceMinor)
+	}
+
+	// Missing account, same account, and currency mismatch must fail.
+	for _, draft := range []*TransferDraft{
+		{FromAccountName: "Missing", ToAccountName: "Wallet", AmountMinor: 10000},
+		{FromAccountName: "Wallet", ToAccountName: "Missing", AmountMinor: 10000},
+		{FromAccountName: "Wallet", ToAccountName: "Wallet", AmountMinor: 10000},
+		{FromAccountName: "Wallet", ToAccountName: "USD Wallet", AmountMinor: 10000},
+	} {
+		if _, err := bot.createTransfer(ctx, wsID, draft); err == nil {
+			t.Errorf("expected error for transfer draft %+v", draft)
+		}
+	}
+}

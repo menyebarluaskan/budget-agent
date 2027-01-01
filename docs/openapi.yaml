@@ -879,6 +879,26 @@ paths:
           description: Invalid configuration
         "403":
           description: Workspace owner or admin access required
+  /api/v1/transfers:
+    post:
+      summary: Create an account-to-account transfer (writes two linked transaction legs)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTransferInput"
+      responses:
+        "201":
+          description: Transfer created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Transfer"
+        "400":
+          description: Invalid input, currency mismatch, or invalid source
+        "404":
+          description: Source or destination account not found
 components:
   schemas:
     Account:
@@ -1496,3 +1516,44 @@ components:
           type: string
         message:
           type: string
+    CreateTransferInput:
+      type: object
+      required:
+        - from_account_id
+        - to_account_id
+        - amount_minor
+      properties:
+        from_account_id:
+          type: string
+        to_account_id:
+          type: string
+        amount_minor:
+          type: integer
+          format: int64
+          minimum: 1
+        occurred_at:
+          type: string
+          format: date-time
+        description:
+          type: string
+        notes:
+          type: string
+        source:
+          type: string
+          enum:
+            - manual
+            - whatsapp
+            - telegram
+            - mcp
+            - receipt
+            - import
+          default: manual
+    Transfer:
+      type: object
+      properties:
+        transfer_id:
+          type: string
+        from:
+          $ref: "#/components/schemas/Transaction"
+        to:
+          $ref: "#/components/schemas/Transaction"

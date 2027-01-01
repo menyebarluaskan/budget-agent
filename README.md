@@ -28,7 +28,8 @@ same API through MCP.
 - Separate workspaces for household members, with optional shared workspaces
   later.
 - Budgets grouped by multiple transaction tags.
-- Wallets, savings, and credit accounts, including transfers between them.
+- Wallets, savings, and credit accounts, including transfers between them
+  (via Web UI Accounts/New Transaction pages and Telegram `/transfer` or `/tf`).
 - Filter by account, tag, budget, and amount.
 - Budget summaries and spending recommendations.
 

@@ -20,6 +20,7 @@ type TransferInput struct {
 	OccurredAt    string
 	Description   string
 	Notes         string
+	Source        string
 }
 
 // Transfer is the pair of transaction rows that make up one transfer.
@@ -50,6 +51,12 @@ func (s *Service) CreateTransfer(ctx context.Context, in TransferInput) (Transfe
 	if in.Description == "" {
 		in.Description = "Transfer"
 	}
+	if in.Source == "" {
+		in.Source = "manual"
+	}
+	if !validSources[in.Source] {
+		return Transfer{}, fmt.Errorf("invalid source %q", in.Source)
+	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -75,10 +82,10 @@ func (s *Service) CreateTransfer(ctx context.Context, in TransferInput) (Transfe
 	now := nowUTC()
 	const insert = `INSERT INTO transactions (id, workspace_id, account_id, amount_minor, occurred_at, description, notes, source, transfer_id, created_at, updated_at)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?)`
-	if _, err := tx.ExecContext(ctx, insert, fromID, in.WorkspaceID, in.FromAccountID, -in.AmountMinor, in.OccurredAt, in.Description, in.Notes, "manual", transferID, now, now); err != nil {
+	if _, err := tx.ExecContext(ctx, insert, fromID, in.WorkspaceID, in.FromAccountID, -in.AmountMinor, in.OccurredAt, in.Description, in.Notes, in.Source, transferID, now, now); err != nil {
 		return Transfer{}, err
 	}
-	if _, err := tx.ExecContext(ctx, insert, toID, in.WorkspaceID, in.ToAccountID, in.AmountMinor, in.OccurredAt, in.Description, in.Notes, "manual", transferID, now, now); err != nil {
+	if _, err := tx.ExecContext(ctx, insert, toID, in.WorkspaceID, in.ToAccountID, in.AmountMinor, in.OccurredAt, in.Description, in.Notes, in.Source, transferID, now, now); err != nil {
 		return Transfer{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -90,7 +97,7 @@ func (s *Service) CreateTransfer(ctx context.Context, in TransferInput) (Transfe
 		OccurredAt:  in.OccurredAt,
 		Description: in.Description,
 		Notes:       in.Notes,
-		Source:      "manual",
+		Source:      in.Source,
 		TagIDs:      []string{},
 		CreatedAt:   now,
 		UpdatedAt:   now,

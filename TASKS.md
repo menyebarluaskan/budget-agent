@@ -110,6 +110,7 @@ tokens (`T-502`) are complete.
 | T-500b | Fix Telegram bot direct service calls, callback handling, and add non-AI manual parser | `[x]` | `fix(telegram): use direct services, wire callbacks, and add manual parser` |
 | T-500c | Add optional credit limit tracking and utilization bar for credit accounts | `[x]` | `feat(accounts): add optional credit limit for credit accounts` |
 | T-500d | Collapse transaction search and filters into a toggle menu | `[x]` | `feat(web): collapse transaction search and filters into toggle menu` |
+| T-500e | Wire account-to-account transfer flows in Web UI (Accounts & New Transaction) and Telegram (`/transfer` / `/tf`) | `[x]` | `feat(transfers): add web UI transfer flows and Telegram /transfer command` |
 | T-501 | Nightly systemd backup timer, parameterized `VACUUM INTO`, and `--keep` retention pruning | `[x]` | `feat(ops): add nightly systemd backup timer and retention pruning` |
 | T-502 | Replace placeholder Bearer auth with HMAC-SHA256 hashed API tokens, scopes, and Settings UI | `[x]` | `feat(auth): add hashed bearer API tokens and Settings UI` |
 | T-503 | Update `TASKS.md` and `README.md` for M4 completion and M5 progress | `[x]` | `docs: update TASKS and README for M4 completion and M5 progress` |
@@ -160,3 +161,4 @@ These are recorded as D1–D13 in `docs/TECH_SPEC.md` §16.
 | 2026-12-30 | Deployed v1 (M0–M4) on Tailscale Quadlet; completed Telegram manual parser, credit limits, collapsible filters, nightly backup timer (`T-501`), and hashed API tokens + Settings UI (`T-502`). |
 | 2026-12-30 | Added multi-workspace creation/deletion, `ADMIN_TAILSCALE_LOGINS` admin panel, `telegram_links` mapping, and Telegram `/workspace` switching (`T-508a`, `T-508b`). |
 | 2027-01-01 | Added per-workspace OpenAI-compatible AI configuration with AES-256-GCM encrypted API keys, server-env fallback, connection testing, Telegram/receipt wiring, and Settings UI (`T-504`). |
+| 2027-01-01 | Added account-to-account transfer UI on Accounts and New Transaction pages, optional transfer `source`, and Telegram `/transfer` (`/tf`) command (`T-500e`). |

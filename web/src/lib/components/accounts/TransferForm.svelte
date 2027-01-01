@@ -3,7 +3,7 @@
 	import type { Account, TransferInput } from '$lib/api/types';
 	import {
 		currencyFractionDigits,
-		formatSignedMoney,
+		formatMoney,
 		occurredAtFromDate,
 		parseMoneyToMinor,
 		todayISODate
@@ -52,7 +52,7 @@
 	);
 	const parsedAmount = $derived(parseMoneyToMinor(amount, digits));
 	const amountPreview = $derived(
-		parsedAmount === null || parsedAmount <= 0 ? null : formatSignedMoney(parsedAmount, currency)
+		parsedAmount === null || parsedAmount <= 0 ? null : formatMoney(parsedAmount, currency)
 	);
 	const visibleError = $derived(localError ?? error);
 
@@ -117,7 +117,9 @@
 				required
 			>
 				{#each usable as account (account.id)}
-					<option value={account.id}>{account.name} · {account.currency}</option>
+					<option value={account.id}>
+						{account.name} · {formatMoney(account.balance_minor, account.currency)}
+					</option>
 				{/each}
 			</select>
 		</div>
@@ -135,7 +137,9 @@
 					<option value="">No matching account</option>
 				{/if}
 				{#each eligibleTo as account (account.id)}
-					<option value={account.id}>{account.name} · {account.currency}</option>
+					<option value={account.id}>
+						{account.name} · {formatMoney(account.balance_minor, account.currency)}
+					</option>
 				{/each}
 			</select>
 		</div>

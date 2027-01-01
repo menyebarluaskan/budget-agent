@@ -452,3 +452,353 @@ func parseScaledDecimal(s string, scale int64) (int64, bool) {
 	}
 	return result, true
 }
+
+// TransferDraft is the parsed representation of an account-to-account transfer.
+type TransferDraft struct {
+	FromAccountName string
+	ToAccountName   string
+	AmountMinor     int64
+	OccurredAt      string
+	Description     string
+	Notes           string
+}
+
+// IsTransferIntent reports whether a plain text message explicitly starts a transfer.
+func IsTransferIntent(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	return strings.HasPrefix(lower, "transfer ") || strings.HasPrefix(lower, "tf ")
+}
+
+// ParseManualTransfer deterministically parses an account-to-account transfer.
+// Examples:
+//   - "500k from Wallet to Savings"
+//   - "1.5jt dari Bank BCA ke Credit Card bayar tagihan"
+//   - "@Wallet -> @Savings 250k"
+//   - `@"Bank BCA" -> @"Credit Card" 500k date:2026-12-01`
+//   - "500k @Wallet @Savings"
+func ParseManualTransfer(text, defaultCurrency string, accountNames []string, now time.Time) (TransferDraft, error) {
+	working := strings.TrimSpace(text)
+	if working == "" {
+		return TransferDraft{}, fmt.Errorf("empty transfer text")
+	}
+
+	if defaultCurrency == "" {
+		defaultCurrency = "IDR"
+	}
+	digits := currencyFractionDigits(defaultCurrency)
+
+	// 1. Extract optional date (date:YYYY-MM-DD or yesterday/kemarin).
+	occurredAt := now.UTC().Format(time.RFC3339)
+	if loc := reDateISO.FindStringSubmatchIndex(working); loc != nil {
+		dateStr := working[loc[2]:loc[3]]
+		if _, err := time.Parse("2006-01-02", dateStr); err != nil {
+			return TransferDraft{}, fmt.Errorf("invalid date %q: use YYYY-MM-DD", dateStr)
+		}
+		occurredAt = dateStr + "T12:00:00Z"
+		working = working[:loc[0]] + " " + working[loc[1]:]
+	} else if loc := reYesterday.FindStringIndex(working); loc != nil {
+		y := now.UTC().AddDate(0, 0, -1).Format("2006-01-02")
+		occurredAt = y + "T12:00:00Z"
+		working = working[:loc[0]] + " " + working[loc[1]:]
+	}
+
+	working = reSpaces.ReplaceAllString(strings.TrimSpace(working), " ")
+
+	sortedAccounts := make([]string, 0, len(accountNames))
+	for _, a := range accountNames {
+		if t := strings.TrimSpace(a); t != "" {
+			sortedAccounts = append(sortedAccounts, t)
+		}
+	}
+	sort.Slice(sortedAccounts, func(i, j int) bool {
+		return len(sortedAccounts[i]) > len(sortedAccounts[j])
+	})
+
+	fromAcc, toAcc, remaining, ok := extractTransferAccounts(working, sortedAccounts)
+	if !ok || fromAcc == "" || toAcc == "" {
+		return TransferDraft{}, fmt.Errorf("specify both source and destination accounts (e.g. 500k from Wallet to Savings)")
+	}
+	if strings.EqualFold(fromAcc, toAcc) {
+		return TransferDraft{}, fmt.Errorf("source and destination accounts must differ")
+	}
+
+	// 2. Extract the first valid positive amount token.
+	remaining = reSpaces.ReplaceAllString(strings.TrimSpace(remaining), " ")
+	tokens := strings.Fields(remaining)
+
+	foundAmount := false
+	var amountMinor int64
+	var descTokens []string
+	for _, tok := range tokens {
+		if !foundAmount {
+			clean := strings.TrimRight(tok, ";,")
+			if minor, sign, aok := parseAmountToken(clean, digits); aok {
+				if sign < 0 {
+					return TransferDraft{}, fmt.Errorf("transfer amount must be positive")
+				}
+				foundAmount = true
+				amountMinor = minor
+				continue
+			}
+		}
+		descTokens = append(descTokens, tok)
+	}
+	if !foundAmount {
+		return TransferDraft{}, fmt.Errorf("no valid amount found")
+	}
+	if amountMinor <= 0 {
+		return TransferDraft{}, fmt.Errorf("transfer amount must be greater than zero")
+	}
+
+	desc := strings.Join(descTokens, " ")
+	if desc == "" {
+		desc = "Transfer"
+	}
+
+	return TransferDraft{
+		FromAccountName: fromAcc,
+		ToAccountName:   toAcc,
+		AmountMinor:     amountMinor,
+		OccurredAt:      occurredAt,
+		Description:     desc,
+	}, nil
+}
+
+// matchAccountAt tries to match an account specification at the start of s.
+// Returns (accountName, rest, ok).
+func matchAccountAt(s string, sortedAccounts []string, requireAt bool) (string, string, bool) {
+	s = strings.TrimLeft(s, " ")
+	if s == "" {
+		return "", "", false
+	}
+	// @"Account Name"
+	if strings.HasPrefix(s, `@"`) {
+		if end := strings.IndexByte(s[2:], '"'); end != -1 {
+			name := strings.TrimSpace(s[2 : 2+end])
+			if name != "" {
+				return name, s[2+end+1:], true
+			}
+		}
+	}
+	// "Account Name"
+	if !requireAt && strings.HasPrefix(s, `"`) {
+		if end := strings.IndexByte(s[1:], '"'); end != -1 {
+			name := strings.TrimSpace(s[1 : 1+end])
+			if name != "" {
+				return name, s[1+end+1:], true
+			}
+		}
+	}
+	// @Known Account Name (longest first)
+	if strings.HasPrefix(s, "@") {
+		after := s[1:]
+		for _, known := range sortedAccounts {
+			if len(after) >= len(known) && strings.EqualFold(after[:len(known)], known) {
+				if len(after) == len(known) || after[len(known)] == ' ' || strings.HasPrefix(after[len(known):], "->") || strings.HasPrefix(after[len(known):], "→") {
+					return known, after[len(known):], true
+				}
+			}
+		}
+		// @single-word
+		if loc := reAccount.FindStringSubmatchIndex(s); loc != nil && loc[0] == 0 {
+			name := strings.TrimSpace(s[loc[2]:loc[3]])
+			if name != "" {
+				return name, s[loc[1]:], true
+			}
+		}
+		return "", "", false
+	}
+	if requireAt {
+		return "", "", false
+	}
+	// Known Account Name without @ (longest first)
+	for _, known := range sortedAccounts {
+		if len(s) >= len(known) && strings.EqualFold(s[:len(known)], known) {
+			if len(s) == len(known) || s[len(known)] == ' ' || strings.HasPrefix(s[len(known):], "->") || strings.HasPrefix(s[len(known):], "→") {
+				return known, s[len(known):], true
+			}
+		}
+	}
+	// Single non-whitespace token (excluding separators and pure arrows)
+	end := strings.IndexByte(s, ' ')
+	tok := s
+	rest := ""
+	if end != -1 {
+		tok = s[:end]
+		rest = s[end:]
+	}
+	lower := strings.ToLower(tok)
+	if tok == "" || tok == "->" || tok == "→" || lower == "to" || lower == "ke" || lower == "from" || lower == "dari" {
+		return "", "", false
+	}
+	return tok, rest, true
+}
+
+func consumeTransferSep(s string) (string, bool) {
+	trimmed := strings.TrimLeft(s, " ")
+	for _, sym := range []string{"->", "→"} {
+		if strings.HasPrefix(trimmed, sym) {
+			return trimmed[len(sym):], true
+		}
+	}
+	lower := strings.ToLower(trimmed)
+	for _, kw := range []string{"to ", "ke "} {
+		if strings.HasPrefix(lower, kw) {
+			return trimmed[len(kw):], true
+		}
+	}
+	return "", false
+}
+
+func extractTransferAccounts(text string, sortedAccounts []string) (string, string, string, bool) {
+	// Strategy 1: explicit "from|dari <A> (to|ke|->|→) <B>"
+	for i := 0; i < len(text); i++ {
+		if i > 0 && text[i-1] != ' ' {
+			continue
+		}
+		lower := strings.ToLower(text[i:])
+		prefixLen := 0
+		if strings.HasPrefix(lower, "from ") {
+			prefixLen = 5
+		} else if strings.HasPrefix(lower, "dari ") {
+			prefixLen = 5
+		}
+		if prefixLen == 0 {
+			continue
+		}
+		fromAcc, afterFrom, ok := matchAccountAt(text[i+prefixLen:], sortedAccounts, false)
+		if !ok {
+			continue
+		}
+		afterSep, sepOK := consumeTransferSep(afterFrom)
+		if !sepOK {
+			continue
+		}
+		toAcc, afterTo, ok2 := matchAccountAt(afterSep, sortedAccounts, false)
+		if !ok2 {
+			continue
+		}
+		remaining := text[:i] + " " + afterTo
+		return fromAcc, toAcc, remaining, true
+	}
+
+	// Strategy 2: explicit arrow "<A> (->|→) <B>"
+	for _, arrow := range []string{"->", "→"} {
+		idx := strings.Index(text, arrow)
+		if idx == -1 {
+			continue
+		}
+		left := strings.TrimRight(text[:idx], " ")
+		right := strings.TrimLeft(text[idx+len(arrow):], " ")
+		toAcc, afterTo, ok2 := matchAccountAt(right, sortedAccounts, false)
+		if !ok2 {
+			continue
+		}
+		fromAcc, beforeFrom, ok1 := matchAccountSuffix(left, sortedAccounts)
+		if !ok1 {
+			continue
+		}
+		remaining := beforeFrom + " " + afterTo
+		return fromAcc, toAcc, remaining, true
+	}
+
+	// Strategy 3: two @ mentions in sequence (optionally separated by to/ke)
+	firstAt := strings.IndexByte(text, '@')
+	if firstAt != -1 {
+		fromAcc, afterFrom, ok1 := matchAccountAt(text[firstAt:], sortedAccounts, true)
+		if ok1 {
+			search := afterFrom
+			if afterSep, sepOK := consumeTransferSep(afterFrom); sepOK {
+				search = afterSep
+			}
+			nextTrim := strings.TrimLeft(search, " ")
+			if strings.HasPrefix(nextTrim, "@") {
+				toAcc, afterTo, ok2 := matchAccountAt(nextTrim, sortedAccounts, true)
+				if ok2 {
+					remaining := text[:firstAt] + " " + afterTo
+					return fromAcc, toAcc, remaining, true
+				}
+			}
+		}
+	}
+
+	// Strategy 4: "<KnownA> (to|ke) <KnownB>"
+	for _, known := range sortedAccounts {
+		for i := 0; i < len(text); i++ {
+			if i > 0 && text[i-1] != ' ' {
+				continue
+			}
+			if len(text[i:]) < len(known) || !strings.EqualFold(text[i:i+len(known)], known) {
+				continue
+			}
+			afterKnown := text[i+len(known):]
+			if afterKnown != "" && afterKnown[0] != ' ' {
+				continue
+			}
+			afterSep, sepOK := consumeTransferSep(afterKnown)
+			if !sepOK {
+				continue
+			}
+			trimmedRight := strings.TrimLeft(afterSep, " ")
+			for _, knownTo := range sortedAccounts {
+				if strings.EqualFold(knownTo, known) {
+					continue
+				}
+				if len(trimmedRight) >= len(knownTo) && strings.EqualFold(trimmedRight[:len(knownTo)], knownTo) {
+					endRest := trimmedRight[len(knownTo):]
+					if endRest == "" || endRest[0] == ' ' {
+						remaining := text[:i] + " " + endRest
+						return known, knownTo, remaining, true
+					}
+				}
+			}
+		}
+	}
+
+	return "", "", "", false
+}
+
+func matchAccountSuffix(left string, sortedAccounts []string) (string, string, bool) {
+	left = strings.TrimRight(left, " ")
+	if left == "" {
+		return "", "", false
+	}
+	// Trailing @"Account Name" or "Account Name"
+	if strings.HasSuffix(left, `"`) {
+		if start := strings.LastIndexByte(left[:len(left)-1], '"'); start != -1 {
+			name := strings.TrimSpace(left[start+1 : len(left)-1])
+			cut := start
+			if cut > 0 && left[cut-1] == '@' {
+				cut--
+			}
+			if name != "" && (cut == 0 || left[cut-1] == ' ') {
+				return name, left[:cut], true
+			}
+		}
+	}
+	// Trailing known account (with or without @), longest first.
+	for _, known := range sortedAccounts {
+		if len(left) >= len(known) && strings.EqualFold(left[len(left)-len(known):], known) {
+			cut := len(left) - len(known)
+			if cut > 0 && left[cut-1] == '@' {
+				cut--
+			}
+			if cut == 0 || left[cut-1] == ' ' {
+				return known, left[:cut], true
+			}
+		}
+	}
+	// Single trailing word (with optional @).
+	start := strings.LastIndexByte(left, ' ')
+	tok := left
+	before := ""
+	if start != -1 {
+		tok = left[start+1:]
+		before = left[:start]
+	}
+	tok = strings.TrimPrefix(tok, "@")
+	if tok == "" {
+		return "", "", false
+	}
+	return tok, before, true
+}

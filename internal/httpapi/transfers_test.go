@@ -107,6 +107,11 @@ func TestCreateTransferRejectsInvalidInput(t *testing.T) {
 			body:   `{"from_account_id":"w1","to_account_id":"w3","amount_minor":100}`,
 			status: http.StatusBadRequest,
 		},
+		{
+			name:   "invalid source",
+			body:   `{"from_account_id":"w1","to_account_id":"w2","amount_minor":100,"source":"bogus"}`,
+			status: http.StatusBadRequest,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -115,5 +120,20 @@ func TestCreateTransferRejectsInvalidInput(t *testing.T) {
 				t.Fatalf("status = %d, want %d; body = %s", rec.Code, tt.status, rec.Body.String())
 			}
 		})
+	}
+}
+
+func TestCreateTransferAcceptsSource(t *testing.T) {
+	handler, _ := setupTransactionTest(t)
+	rec := postTransfer(t, handler, `{"from_account_id":"w1","to_account_id":"w2","amount_minor":5000,"source":"telegram"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want %d; body = %s", rec.Code, http.StatusCreated, rec.Body.String())
+	}
+	var transfer transactions.Transfer
+	if err := json.NewDecoder(rec.Body).Decode(&transfer); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if transfer.From.Source != "telegram" || transfer.To.Source != "telegram" {
+		t.Fatalf("sources = (%q, %q), want (telegram, telegram)", transfer.From.Source, transfer.To.Source)
 	}
 }

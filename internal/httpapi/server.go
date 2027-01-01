@@ -1003,6 +1003,7 @@ func registerTransactionRoutes(mux *http.ServeMux, svc *transactions.Service) {
 			OccurredAt    string `json:"occurred_at"`
 			Description   string `json:"description"`
 			Notes         string `json:"notes"`
+			Source        string `json:"source"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid json")
@@ -1016,6 +1017,7 @@ func registerTransactionRoutes(mux *http.ServeMux, svc *transactions.Service) {
 			OccurredAt:    body.OccurredAt,
 			Description:   body.Description,
 			Notes:         body.Notes,
+			Source:        body.Source,
 		})
 		if err != nil {
 			if errors.Is(err, transactions.ErrNotFound) {

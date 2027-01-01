@@ -1,8 +1,14 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import { onMount } from 'svelte';
-	import { deleteAccount as removeAccount, listAccounts, updateAccount } from '$lib/api/client';
-	import type { Account } from '$lib/api/types';
+	import {
+		createTransfer,
+		deleteAccount as removeAccount,
+		listAccounts,
+		updateAccount
+	} from '$lib/api/client';
+	import type { Account, TransferInput } from '$lib/api/types';
+	import TransferForm from '$lib/components/accounts/TransferForm.svelte';
 	import ButtonLink from '$lib/components/ButtonLink.svelte';
 	import EmptyState from '$lib/components/EmptyState.svelte';
 	import PageHeader from '$lib/components/PageHeader.svelte';
@@ -11,6 +17,39 @@
 	let accounts = $state<Account[]>([]);
 	let loading = $state(true);
 	let error = $state<string | null>(null);
+	let transferOpen = $state(false);
+	let transferBusy = $state(false);
+	let transferError = $state<string | null>(null);
+	let transferNotice = $state<string | null>(null);
+
+	const canTransfer = $derived(
+		accounts.some(
+			(a, i) =>
+				!a.archived && accounts.slice(i + 1).some((b) => !b.archived && b.currency === a.currency)
+		)
+	);
+
+	function toggleTransfer() {
+		transferOpen = !transferOpen;
+		transferError = null;
+		transferNotice = null;
+	}
+
+	async function handleTransfer(input: TransferInput) {
+		transferBusy = true;
+		transferError = null;
+		transferNotice = null;
+		try {
+			await createTransfer(input);
+			transferOpen = false;
+			transferNotice = 'Transfer saved.';
+			await load();
+		} catch (cause) {
+			transferError = cause instanceof Error ? cause.message : 'Transfer could not be saved.';
+		} finally {
+			transferBusy = false;
+		}
+	}
 
 	async function load() {
 		loading = true;
@@ -52,9 +91,55 @@
 	description="Track wallets, savings, and credit balances in one place."
 />
 
-<div class="mt-4 flex justify-end">
+<div class="mt-4 flex flex-wrap justify-end gap-2">
+	<button
+		type="button"
+		class="inline-flex min-h-11 items-center justify-center rounded-xl border border-line bg-surface px-4 text-sm font-semibold text-ink transition-colors hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-50"
+		disabled={!canTransfer}
+		title={canTransfer
+			? 'Transfer money between accounts'
+			: 'Add two active accounts with the same currency'}
+		onclick={toggleTransfer}
+	>
+		{transferOpen ? 'Close transfer' : 'Transfer'}
+	</button>
 	<ButtonLink href="/accounts/new">Add account</ButtonLink>
 </div>
+
+{#if transferNotice}
+	<div
+		role="status"
+		class="mt-4 flex items-center justify-between gap-3 rounded-card border border-positive/40 bg-positive/5 px-4 py-3 text-sm text-positive"
+	>
+		<span>{transferNotice}</span>
+		<button
+			type="button"
+			class="text-xs font-semibold hover:underline"
+			onclick={() => (transferNotice = null)}
+		>
+			Dismiss
+		</button>
+	</div>
+{/if}
+
+{#if transferOpen && canTransfer}
+	<section
+		class="mt-4 rounded-card border border-line bg-surface p-4 shadow-card sm:p-5"
+		aria-labelledby="transfer-heading"
+	>
+		<h2 id="transfer-heading" class="mb-4 text-base font-semibold tracking-tight">
+			Transfer between accounts
+		</h2>
+		<TransferForm
+			{accounts}
+			submitLabel="Save transfer"
+			busy={transferBusy}
+			error={transferError}
+			onCancel={() => (transferOpen = false)}
+			onSubmit={handleTransfer}
+		/>
+	</section>
+{/if}
 
 {#if loading}
 	<div class="mt-6 space-y-3" aria-hidden="true">

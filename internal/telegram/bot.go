@@ -34,6 +34,7 @@ const maxReceiptBytes = 10 * 1024 * 1024
 
 type pendingDraft struct {
 	Draft       ai.TransactionDraft
+	Transfer    *TransferDraft
 	WorkspaceID string
 	Currency    string
 }
@@ -283,6 +284,16 @@ func (b *Bot) handleText(ctx context.Context, msg *tgbotapi.Message) {
 	if pending := b.getDraft(msg.From.ID); pending != nil {
 		switch strings.ToLower(text) {
 		case "yes", "y", "confirm":
+			if pending.Transfer != nil {
+				tr, err := b.createTransfer(ctx, pending.WorkspaceID, pending.Transfer)
+				if err != nil {
+					b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to save transfer: %v", err))
+					return
+				}
+				b.clearDraft(msg.From.ID)
+				b.sendMessage(msg.Chat.ID, fmt.Sprintf("✅ Transfer saved! (ID: %s)", tr.TransferID))
+				return
+			}
 			tx, err := b.createTransaction(ctx, pending.WorkspaceID, &pending.Draft)
 			if err != nil {
 				b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to save transaction: %v", err))
@@ -296,6 +307,17 @@ func (b *Bot) handleText(ctx context.Context, msg *tgbotapi.Message) {
 			b.sendMessage(msg.Chat.ID, "❌ Cancelled.")
 			return
 		}
+	}
+
+	// Explicit transfer intent without slash command (e.g. "transfer 500k from Wallet to Savings").
+	if IsTransferIntent(text) {
+		parts := strings.SplitN(text, " ", 2)
+		rest := ""
+		if len(parts) == 2 {
+			rest = strings.TrimSpace(parts[1])
+		}
+		b.parseTransferAndConfirm(ctx, msg, rest)
+		return
 	}
 
 	// Natural language parsing when AI is enabled for the user's active workspace,
@@ -335,6 +357,12 @@ func (b *Bot) handleCommand(ctx context.Context, msg *tgbotapi.Message, text str
 			return
 		}
 		b.parseManualAndConfirm(ctx, msg, args)
+	case "/transfer", "/tf":
+		if args == "" {
+			b.sendMessage(msg.Chat.ID, "Usage: /transfer 500k from Wallet to Savings\nExamples:\n• /tf 1.5jt dari Bank BCA ke Credit Card\n• /tf @Wallet -> @Savings 250k")
+			return
+		}
+		b.parseTransferAndConfirm(ctx, msg, args)
 	case "/accounts":
 		wsID, _, err := b.resolveWorkspaceForUser(ctx, msg.From.ID)
 		if err != nil {
@@ -457,12 +485,18 @@ Just send a message or use /add:
 
 *Commands:*
 /add <text> — Parse and confirm a transaction
+/transfer <text> (or /tf) — Move money between accounts
 /accounts — List accounts with balances
 /budgets — Show active budgets
 /recent — Show the last 5 transactions
 /workspace [name] — List or switch your active workspace
 /ai <receipt\_id> — Parse an uploaded receipt with AI
 /help — Show this help
+
+*Transfer examples:*
+• ` + "`/transfer 500k from Wallet to Savings`" + `
+• ` + "`/tf 1.5jt dari Bank BCA ke Credit Card bayar tagihan`" + `
+• ` + "`transfer @Wallet -> @Savings 250k`" + `
 
 *Receipts:*
 Send a photo of a receipt — I'll store it and run local OCR if available.
@@ -506,6 +540,113 @@ func (b *Bot) parseManualAndConfirm(ctx context.Context, msg *tgbotapi.Message, 
 	// Determine display currency from matched or default active account.
 	displayCurrency := b.resolveCurrency(accs, draft.AccountName)
 	b.sendConfirmation(msg.Chat.ID, msg.From.ID, wsID, wsName, displayCurrency, draft)
+}
+
+func (b *Bot) parseTransferAndConfirm(ctx context.Context, msg *tgbotapi.Message, text string) {
+	wsID, wsName, err := b.resolveWorkspaceForUser(ctx, msg.From.ID)
+	if err != nil {
+		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to resolve workspace: %v", err))
+		return
+	}
+	accs, err := b.accountsSvc.List(ctx, wsID)
+	if err != nil {
+		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Failed to load accounts: %v", err))
+		return
+	}
+	var active []accounts.Account
+	var accountNames []string
+	for _, a := range accs {
+		if !a.Archived {
+			active = append(active, a)
+			accountNames = append(accountNames, a.Name)
+		}
+	}
+	if len(active) < 2 {
+		b.sendMessage(msg.Chat.ID, "❌ You need at least two active accounts to create a transfer.")
+		return
+	}
+
+	now := time.Now().UTC()
+	draft, err := ParseManualTransfer(text, b.defaultCurrency, accountNames, now)
+	if err != nil {
+		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ %v\nTry: /transfer 500k from Wallet to Savings", err))
+		return
+	}
+
+	fromAcc, ok := findActiveAccount(active, draft.FromAccountName)
+	if !ok {
+		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Source account not found: %s", draft.FromAccountName))
+		return
+	}
+	toAcc, ok := findActiveAccount(active, draft.ToAccountName)
+	if !ok {
+		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Destination account not found: %s", draft.ToAccountName))
+		return
+	}
+	if fromAcc.ID == toAcc.ID {
+		b.sendMessage(msg.Chat.ID, "❌ Source and destination accounts must differ.")
+		return
+	}
+	if fromAcc.Currency != toAcc.Currency {
+		b.sendMessage(msg.Chat.ID, fmt.Sprintf("❌ Accounts must use the same currency (%s vs %s).", fromAcc.Currency, toAcc.Currency))
+		return
+	}
+
+	// Re-parse using source account currency when it differs from workspace default.
+	if fromAcc.Currency != "" && !strings.EqualFold(fromAcc.Currency, b.defaultCurrency) {
+		if reparsed, rerr := ParseManualTransfer(text, fromAcc.Currency, accountNames, now); rerr == nil {
+			draft = reparsed
+		}
+	}
+	draft.FromAccountName = fromAcc.Name
+	draft.ToAccountName = toAcc.Name
+
+	b.sendTransferConfirmation(msg.Chat.ID, msg.From.ID, wsID, wsName, fromAcc.Currency, draft)
+}
+
+func findActiveAccount(active []accounts.Account, name string) (accounts.Account, bool) {
+	for _, a := range active {
+		if strings.EqualFold(a.Name, name) {
+			return a, true
+		}
+	}
+	return accounts.Account{}, false
+}
+
+func (b *Bot) sendTransferConfirmation(chatID, userID int64, wsID, wsName, currency string, draft TransferDraft) {
+	occurredAt := draft.OccurredAt
+	if occurredAt == "" {
+		occurredAt = time.Now().UTC().Format(time.RFC3339)
+		draft.OccurredAt = occurredAt
+	}
+
+	amountStr := formatMoney(draft.AmountMinor, currency, false)
+	var details strings.Builder
+	fmt.Fprintf(&details, "✅ *Confirm Transfer*\n\n")
+	fmt.Fprintf(&details, "💰 %s\n", escapeMarkdown(amountStr))
+	fmt.Fprintf(&details, "📤 From: %s\n", escapeMarkdown(draft.FromAccountName))
+	fmt.Fprintf(&details, "📥 To: %s\n", escapeMarkdown(draft.ToAccountName))
+	fmt.Fprintf(&details, "📝 %s\n", escapeMarkdown(draft.Description))
+	if wsName != "" {
+		fmt.Fprintf(&details, "🗂 Workspace: %s\n", escapeMarkdown(wsName))
+	}
+	fmt.Fprintf(&details, "📅 %s\n\n", escapeMarkdown(formatShortDate(occurredAt)))
+	details.WriteString("Tap below or reply *yes* to save, *no* to cancel.")
+
+	copyDraft := draft
+	b.storeDraft(userID, &pendingDraft{
+		Transfer:    &copyDraft,
+		WorkspaceID: wsID,
+		Currency:    currency,
+	})
+
+	keyboard := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("✅ Yes, transfer", fmt.Sprintf("confirm_tf:%d", userID)),
+			tgbotapi.NewInlineKeyboardButtonData("❌ Cancel", fmt.Sprintf("cancel_tf:%d", userID)),
+		),
+	)
+	b.sendMarkdownWithKeyboard(chatID, details.String(), keyboard)
 }
 
 func (b *Bot) parseAndConfirmTransaction(ctx context.Context, msg *tgbotapi.Message, text, wsID, wsName string, provider ai.Provider) {
@@ -900,7 +1041,32 @@ func (b *Bot) HandleCallback(ctx context.Context, callback *tgbotapi.CallbackQue
 		return
 	}
 
-	if strings.HasPrefix(data, "cancel_tx:") {
+	if strings.HasPrefix(data, "confirm_tf:") {
+		pending := b.getDraft(userID)
+		if pending == nil || pending.Transfer == nil {
+			b.answerCallback(callback.ID, "Draft expired")
+			return
+		}
+
+		tr, err := b.createTransfer(ctx, pending.WorkspaceID, pending.Transfer)
+		if err != nil {
+			b.answerCallback(callback.ID, "Failed: "+err.Error())
+			b.sendMessage(chatID, fmt.Sprintf("❌ Failed to save transfer: %v", err))
+			return
+		}
+
+		b.clearDraft(userID)
+		b.editMessage(chatID, callback.Message.MessageID, fmt.Sprintf("✅ Transfer saved!\n%s: %s → %s\n%s\nID: `%s`",
+			escapeMarkdown(formatMoney(tr.To.AmountMinor, pending.Currency, false)),
+			escapeMarkdown(pending.Transfer.FromAccountName),
+			escapeMarkdown(pending.Transfer.ToAccountName),
+			escapeMarkdown(tr.To.Description),
+			tr.TransferID))
+		b.answerCallback(callback.ID, "Saved!")
+		return
+	}
+
+	if strings.HasPrefix(data, "cancel_tx:") || strings.HasPrefix(data, "cancel_tf:") {
 		b.clearDraft(userID)
 		b.editMessage(chatID, callback.Message.MessageID, "❌ Cancelled")
 		b.answerCallback(callback.ID, "Cancelled")
@@ -908,6 +1074,55 @@ func (b *Bot) HandleCallback(ctx context.Context, callback *tgbotapi.CallbackQue
 	}
 
 	b.answerCallback(callback.ID, "Unknown action")
+}
+
+func (b *Bot) createTransfer(ctx context.Context, wsID string, draft *TransferDraft) (transactions.Transfer, error) {
+	if draft == nil {
+		return transactions.Transfer{}, fmt.Errorf("missing transfer draft")
+	}
+	accs, err := b.accountsSvc.List(ctx, wsID)
+	if err != nil {
+		return transactions.Transfer{}, fmt.Errorf("list accounts: %w", err)
+	}
+	var active []accounts.Account
+	for _, a := range accs {
+		if !a.Archived {
+			active = append(active, a)
+		}
+	}
+	fromAcc, ok := findActiveAccount(active, draft.FromAccountName)
+	if !ok {
+		return transactions.Transfer{}, fmt.Errorf("source account not found: %s", draft.FromAccountName)
+	}
+	toAcc, ok := findActiveAccount(active, draft.ToAccountName)
+	if !ok {
+		return transactions.Transfer{}, fmt.Errorf("destination account not found: %s", draft.ToAccountName)
+	}
+	occurredAt := draft.OccurredAt
+	if occurredAt == "" {
+		occurredAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	tr, err := b.txSvc.CreateTransfer(ctx, transactions.TransferInput{
+		WorkspaceID:   wsID,
+		FromAccountID: fromAcc.ID,
+		ToAccountID:   toAcc.ID,
+		AmountMinor:   draft.AmountMinor,
+		OccurredAt:    occurredAt,
+		Description:   draft.Description,
+		Notes:         draft.Notes,
+		Source:        "telegram",
+	})
+	if err != nil {
+		return transactions.Transfer{}, err
+	}
+	_ = audit.Log(ctx, b.db, audit.Entry{
+		WorkspaceID: wsID,
+		Actor:       "telegram",
+		Action:      "transfer.created",
+		EntityType:  "transfer",
+		EntityID:    tr.TransferID,
+	})
+	return tr, nil
 }
 
 func (b *Bot) createTransaction(ctx context.Context, wsID string, draft *ai.TransactionDraft) (transactions.Transaction, error) {
