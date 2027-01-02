@@ -10,6 +10,7 @@ Image=docker.io/tailscale/tailscale:latest
 Pod=budget-agent.pod
 Environment=TS_HOSTNAME=budgetan
 Environment=TS_USERSPACE=true
+Environment=TS_AUTH_ONCE=true
 Environment=TS_STATE_DIR=/var/lib/tailscale
 Environment=TS_SERVE_CONFIG=/etc/tailscale/serve.json
 Secret=ts_authkey_container,type=env,target=TS_AUTHKEY
