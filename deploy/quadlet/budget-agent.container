@@ -19,6 +19,7 @@ HealthOnFailure=kill
 
 [Service]
 Restart=on-failure
+RestartSec=5
 TimeoutStartSec=120
 
 [Install]

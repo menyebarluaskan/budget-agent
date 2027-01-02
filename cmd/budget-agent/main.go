@@ -206,19 +206,11 @@ func run() error {
 		errCh <- server.ListenAndServe()
 	}()
 
-	// Start Telegram bot if configured
+	// Start Telegram bot with retry/backoff if configured
 	if cfg.TelegramBotToken != "" {
-		tgBot, err := telegram.NewBot(cfg, aiProvider, database)
-		if err != nil {
-			logger.Warn("Telegram bot init failed", "error", err)
-		} else {
-			go func() {
-				logger.Info("Telegram bot starting")
-				if err := tgBot.Start(ctx); err != nil && err != context.Canceled {
-					logger.Error("Telegram bot error", "error", err)
-				}
-			}()
-		}
+		go runTelegramWithRetry(ctx, logger, cfg.TelegramBotToken, func() (telegramRunner, error) {
+			return telegram.NewBot(cfg, aiProvider, database)
+		}, 5*time.Second, 60*time.Second)
 	}
 
 	select {
@@ -239,4 +231,78 @@ func run() error {
 	}
 
 	return nil
+}
+
+type telegramRunner interface {
+	Start(ctx context.Context) error
+}
+
+func redactSecret(msg, secret string) string {
+	if secret == "" {
+		return msg
+	}
+	return strings.ReplaceAll(msg, secret, "[redacted]")
+}
+
+func runTelegramWithRetry(ctx context.Context, logger *slog.Logger, token string, connect func() (telegramRunner, error), initialBackoff, maxBackoff time.Duration) {
+	if initialBackoff <= 0 {
+		initialBackoff = 5 * time.Second
+	}
+	if maxBackoff < initialBackoff {
+		maxBackoff = initialBackoff
+	}
+	backoff := initialBackoff
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		bot, err := connect()
+		if err != nil {
+			logger.Warn("Telegram bot init failed, retrying",
+				"retry_in", backoff.String(),
+				"error", redactSecret(err.Error(), token),
+			)
+			if !waitBackoff(ctx, backoff) {
+				return
+			}
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			continue
+		}
+
+		backoff = initialBackoff
+		logger.Info("Telegram bot starting")
+		err = bot.Start(ctx)
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			return
+		}
+		errMsg := ""
+		if err != nil {
+			errMsg = redactSecret(err.Error(), token)
+		}
+		logger.Error("Telegram bot stopped unexpectedly, restarting",
+			"retry_in", backoff.String(),
+			"error", errMsg,
+		)
+		if !waitBackoff(ctx, backoff) {
+			return
+		}
+		backoff *= 2
+		if backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
+}
+
+func waitBackoff(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }

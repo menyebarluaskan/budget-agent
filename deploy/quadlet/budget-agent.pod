@@ -1,9 +1,16 @@
 [Unit]
 Description=Budget Agent pod
 After=network-online.target
+Wants=network-online.target
 
 [Pod]
 PodName=budget-agent
+
+[Service]
+# network-online.target can fire before IPv4 DHCP/DNS finishes, leaving
+# the rootless pod namespace without an IPv4 route. Wait until both are ready.
+TimeoutStartSec=5min
+ExecStartPre=/bin/sh -c 'until ip -4 route show default >/dev/null 2>&1 && getent hosts controlplane.tailscale.com >/dev/null 2>&1; do sleep 1; done'
 
 [Install]
 WantedBy=default.target
